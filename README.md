@@ -36,7 +36,7 @@ Still, it's a memory editor: **keep your own backups**, and make changes while y
 
 - Windows 10 or 11
 - The Eden emulator, running MLB The Show 26 **v1.0.20** (other versions aren't supported yet)
-- The [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) to build it (or the .NET 8 Desktop Runtime if someone gives you a built copy)
+- (Optional, only for building from source) The [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) to build it (or the .NET 8 Desktop Runtime if someone gives you a built copy)
 
 ### Basic use
 
