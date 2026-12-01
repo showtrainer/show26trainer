@@ -21,6 +21,7 @@ Changes you make show up in the game right away, and they stay once you save in-
 - **Track your edits:** the game sometimes changes ratings on its own (progression, slumps). ShowTrainer remembers what you set and can put it back with one click.
 - **Compare the league:** take a "snapshot" of every player, sim some games, and see exactly what changed. You can also export all ratings to a spreadsheet.
 - **Undo:** every change is logged, and you can undo it.
+- **Perk mod (optional):** an extra upgrade level for every perk, stronger boosts, 1-token upgrades, and every perk unlocked. See [Perk mod](#perk-mod) below.
 
 ### Is it safe for my save?
 
@@ -43,6 +44,45 @@ Still, it's a memory editor: **keep your own backups**, and make changes while y
 2. Run `ShowTrainer.exe` and press **Attach**. It finds the game on its own.
 3. Pick a tab (**Targets** for your own player, **Players** for anyone), type the new value, and press **Apply**.
 4. Check it in the game, then **save in-game** so it sticks.
+
+### Perk mod
+
+Road to the Show perks are defined in a game file, `FRONTEND\RTTS\PERKS.XML`. A small script builds a changed copy of it as an
+**Eden mod**. The game and your dump stay untouched, and you can switch the mod off at any time.
+
+**What it changes:**
+- **One more upgrade level:** perks that stopped at Level 4 (like Quick and Easy) can now be mastered at Level 5, like the rest.
+- **Stronger boosts:** every perk's boost is 50% higher (capped at 100).
+- **Cheaper upgrades:** every upgrade costs 1 token.
+- **Everything unlocked:** every perk's unlock requirement becomes "Speed attribute at least 1". Padlocks open after your next played or simmed game.
+  The two perks the game has switched off stay off.
+
+**How to install it:**
+1. In Eden, right-click the game and choose **Dump RomFS**. This copies the game's files to
+   `%APPDATA%\eden\dump\0100AA7024094000\romfs`. Use your own copy of the game.
+2. Install [Python 3](https://www.python.org/downloads/) if you don't have it.
+3. **Close Eden** (it keeps the mod file locked while the game runs), then run this from the ShowTrainer folder:
+   ```powershell
+   python tools\perkmod.py "$env:APPDATA\eden\dump\0100AA7024094000\romfs\FRONTEND\RTTS\PERKS.XML" "$env:APPDATA\eden\load\0100AA7024094000\ShowTrainer Perks\romfs\FRONTEND\RTTS\PERKS.XML"
+   ```
+   The script creates the mod folder if it doesn't exist yet.
+4. **Back up your save**, start Eden, load your career and open **Perks**.
+
+**Options:** add any of these to the end of the command.
+
+| Option | Effect |
+|---|---|
+| `--no-extra` | Keep the original max levels. |
+| `--boost 1` | Keep the original boost strengths (or pick another multiplier). |
+| `--cost 0` | Keep the original token costs. |
+| `--no-unlock` | Keep the original unlock requirements. |
+| `--keep-unlock-type` | Only lower the requirement numbers (40 steals becomes 1). Record, award and minors-only unlocks stay as they are. |
+
+**To turn it off:** in Eden, right-click the game, choose **Properties** → **Add-ons**, and untick **ShowTrainer Perks**.
+If you upgraded a perk past its normal max, the game may act oddly with that perk once the mod is off, so keep your backup.
+
+The mod was tested on game version 1.0.20: the extra level, 1-token costs and unlocks all survived a save and an Eden restart.
+Never share the generated `PERKS.XML`: it's the game's own file. Everyone builds the mod from their own dump.
 
 ShowTrainer is a fan-made tool. It isn't made by, or connected to, Sony San Diego Studio, MLB, Nintendo or the Eden team.
 It's released under the [MIT License](LICENSE).

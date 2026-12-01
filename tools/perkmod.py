@@ -77,6 +77,8 @@ def fix_perk(m):
 
 out = re.sub(r'<Perk .*?</Perk>', fix_perk, text, flags=re.S)
 ET.fromstring(out)  # must still parse
+import os
+os.makedirs(os.path.dirname(os.path.abspath(a.dst)), exist_ok=True)
 open(a.dst, "wb").write(out.encode("utf-8"))
 print(f"{len(changes)} structural changes; boost x{a.boost} (cap {a.cap}); unlock -> 1: {not a.no_unlock}; cost -> {a.cost or 'unchanged'}")
 for c in changes: print("  " + c)
