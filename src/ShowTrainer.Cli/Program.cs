@@ -304,6 +304,69 @@ switch (cmd)
         Console.WriteLine($"{found} hit(s)");
         break;
     }
+    case "sparse": // sparse <max per 4 KB page> [max lines]: scan results that sit alone in quiet pages, with the bytes around them (read-only)
+    {
+        if (session.Scan == null) { Console.Error.WriteLine("No scan in session."); return 4; }
+        var r = session.Scan.ToResults(); int per = int.Parse(argv[1]), maxLines = argv.Count > 2 ? int.Parse(argv[2]) : 200, lines = 0;
+        var pages = Enumerable.Range(0, r.Addresses.Length).GroupBy(i => r.Addresses[i] >> 12).Where(g => g.Count() <= per).ToList();
+        Console.WriteLine($"{r.Addresses.Length:N0} results in {r.Addresses.Select(a => a >> 12).Distinct().Count():N0} pages; {pages.Count:N0} pages with <= {per}");
+        foreach (var g in pages)
+            foreach (var i in g)
+            {
+                if (lines++ >= maxLines) goto sparseDone;
+                ulong va = r.Addresses[i];
+                var ctxb = layout.Memory.ReadBytes(va - 8, 24);
+                Console.WriteLine($"{layout.FormatAddress(va),-28} now {ctxb?[8].ToString() ?? "?",3}  [{g.Count()} in page]  " + (ctxb == null ? "" : BitConverter.ToString(ctxb).Replace('-', ' ')));
+            }
+        sparseDone:
+        break;
+    }
+    case "around": // around <radius> <v1,v2,...> [max]: scan results with every value present as a byte within radius (not at the result itself) (read-only)
+    {
+        if (session.Scan == null) { Console.Error.WriteLine("No scan in session."); return 4; }
+        var r = session.Scan.ToResults(); int rad = int.Parse(argv[1]), max = argv.Count > 3 ? int.Parse(argv[3]) : 100, found = 0;
+        var need = argv[2].Split(',').Select(byte.Parse).ToArray();
+        foreach (var va in r.Addresses)
+        {
+            var b = layout.Memory.ReadBytes(va - (ulong)rad, rad * 2 + 1);
+            if (b == null) continue;
+            var used = new HashSet<int> { rad };
+            bool ok = need.All(v => { for (int k = 0; k < b.Length; k++) if (!used.Contains(k) && b[k] == v) { used.Add(k); return true; } return false; });
+            if (!ok) continue;
+            Console.WriteLine($"{layout.FormatAddress(va),-28} " + BitConverter.ToString(b).Replace('-', ' '));
+            if (++found >= max) break;
+        }
+        Console.WriteLine($"{found} hit(s)");
+        break;
+    }
+    case "seq": // seq <stride 1|2|4> <v1,v2,?,...> [max]: heap places holding these values in a row, each element <stride> bytes, ? = any (read-only)
+    {
+        int st = int.Parse(argv[1]);
+        var pat = argv[2].Split(',').Select(t => t.Trim() == "?" ? (long?)null : long.Parse(t)).ToArray();
+        int max = argv.Count > 3 ? int.Parse(argv[3]) : 30, found = 0, span = pat.Length * st;
+        int first = Array.FindIndex(pat, v => v != null);
+        layout.Memory.Refresh();
+        foreach (var seg in layout.Memory.Segments.Where(x => x.Va >= layout.HeapBase && x.Va < layout.HeapBase + layout.HeapSize))
+            for (ulong off = 0; off < seg.Size && found < max; off += 1 << 20)
+            {
+                int len = (int)Math.Min((1UL << 20) + (ulong)span, seg.Size - off);
+                var buf = new byte[len];
+                if (!layout.Memory.Process.Read(seg.Host + off, buf)) continue;
+                long V(int i) => st == 1 ? buf[i] : st == 2 ? BitConverter.ToUInt16(buf, i) : BitConverter.ToUInt32(buf, i);
+                for (int i = 0; i + span <= len && i < (1 << 20) && found < max; i += st)
+                {
+                    if (V(i + first * st) != pat[first]) continue;
+                    bool ok = true;
+                    for (int k = 0; k < pat.Length && ok; k++) if (pat[k] is long w && V(i + k * st) != w) ok = false;
+                    if (!ok) continue;
+                    found++;
+                    ulong va = seg.Va + off + (ulong)i;
+                    Console.WriteLine($"{layout.FormatAddress(va)}  " + string.Join(" ", Enumerable.Range(-4, pat.Length + 8).Select(k => i + k * st).Where(j => j >= 0 && j + st <= len).Select(j => V(j).ToString())));
+                }
+            }
+        Console.WriteLine($"{found} hit(s)");
+        break;
+    }
     case "myedits": // myedits [--reapply --backed-up]: remembered player edits for this career, and which the game changed
     {
         if (PT.UserName(layout) is not string career) { Console.Error.WriteLine("Career not readable (loading?)."); return 6; }

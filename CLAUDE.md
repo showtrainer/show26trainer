@@ -24,7 +24,7 @@ dotnet build ShowTrainer.sln -c Release
 src\ShowTrainer.App\bin\Release\net8.0-windows\ShowTrainer.exe
 src\ShowTrainer.Cli\bin\Release\net8.0-windows\showtrainer-cli.exe detect
 ```
-- The CLI commands are `detect`, `check`, `set`, `export`, `cheatsim`, `players`, `pinfo`, `pset`, `psnap`, `pdiff`, `prestore`, `leaguesnap`, `leaguediff`, `leaguecsv`, `myedits`, `pdump`, and the scan commands `near`, `first`, `next`, `results`, `group`, `ptrscan`, `ptrcheck` and `hexdump`.
+- The CLI commands are `detect`, `check`, `set`, `export`, `cheatsim`, `players`, `pinfo`, `pset`, `psnap`, `pdiff`, `prestore`, `leaguesnap`, `leaguediff`, `leaguecsv`, `myedits`, `pdump`, and the scan commands `near`, `seq` (value run, `?` = any), `sparse` (results alone in quiet 4 KB pages), `around` (results with given byte values nearby), `first`, `next`, `results`, `group`, `ptrscan`, `ptrcheck` and `hexdump`.
 - `pset "<full name>" "<field>" <value> --backed-up` needs exactly one name match. The field is a rating (0-99) or a setting label (`"Quirk: Dead Red" on`, `"Pitching role" CP`, `"Secondary RF" 1`, `"Two-way player" 1`, `"Primary position" RF`).
 - After editing the profile, copy `profiles/*.json` to the app's `bin/.../profiles`.
 - **GitHub:** `showtrainer/show26trainer` (remote `origin`, branch `main`; the repo uses Git Credential Manager). Release v1.0 published 2026-11-27.
@@ -148,6 +148,35 @@ The same layout holds for every player.
   - Proven: Career SV 178.
   - Season edits can move the career total by the same amount (checkbox in the Targets tab).
 - **Not found:** GS, BS, HR and per-pitch control. Breaks match by value only. Velocity is a guess.
+
+### Perks (RTTS, not found yet; 2026-11-27)
+- The perks screen has four tabs: Batting 15, Pitching 14, Fielding 9 and Baserunning 9. Grey = Level 1, padlock = locked. Max level varies by perk: Quick and Easy maxes at Level 4, after costs of 5, 10 and 15 tokens. The coin shown on the perks screen is the RTTS tokens value (`[main+2C5C9D8]+12C0`).
+- Ruled out:
+  - one byte per perk in grid order, at stride 1, 2 or 4, counted from 0 or from 1;
+  - anywhere within 12 KB of the token record;
+  - a level byte that rises by 1 next to another perk's level byte;
+  - a tokens-spent value (+5, near 30 and 5).
+- Every purchase rewrites millions of heap bytes, including what looks like compressed data. Perks are probably in a serialized or packed block, or are stored by perk ID.
+- Next idea: follow pointers from the RTTS player entry or the token record to a perk list, or find the perk ID table first.
+- **Perk definitions are in RomFS** `FRONTEND/RTTS/PERKS.XML`, plain XML. There are 59 perks, and each has:
+  - Cost (one entry per upgrade, so max level = costs + 1);
+  - 4 Desc entries and 4-column TriggerParameter;
+  - Effect strength per upgrade, plus AddEffect;
+  - UnlockCriteria with a value.
+  25 perks have 3 upgrades, 33 have 4 (Pulse Pounder has 4 costs but only 3 effects), and Brick Wall and Hose Piece are disabled.
+- **Perk mod (2026-11-30):** `tools/perkmod.py` builds it from the user's RomFS dump (`%APPDATA%/eden/dump/0100AA7024094000/romfs`) into Eden's mod folder (`%APPDATA%/eden/load/0100AA7024094000/ShowTrainer Perks/romfs/FRONTEND/RTTS/PERKS.XML`). Never commit game files.
+  - Defaults:
+    - a 4th upgrade for 3-upgrade perks (Level 4 effect = Level 3 + 10, Level 3's description, trigger column copied);
+    - Effect strength ×1.5, rounded to 5, capped at 100;
+    - every UnlockCriteria replaced by one "Speed >= 1" rule (type 5, option 12, value 1), because lowering values can't help record, award or minors-only unlocks (`--keep-unlock-type` only lowers values instead);
+    - every cost set to 1.
+  - Disabled perks are unchanged.
+  - Save backup: `backups/20261130_220205_before_perkmod`.
+  - **Proven in game (2026-11-30):**
+    - Quick and Easy showed a 1-token upgrade at Level 4, then went to mastered with 4 gems.
+    - It survived an in-game save (SAVE_000 Nov 29 18:29 -> Nov 30 22:10) and a full Eden restart.
+    - Padlocked perks unlocked after playing or simming one game. They don't unlock right away.
+  - Eden keeps the mod file open while the game runs, so close Eden before reinstalling.
 
 ## Open state / next steps
 - **Trout:** the old unsaved Reaction edit is gone (Eden restarted without saving). No open action.
