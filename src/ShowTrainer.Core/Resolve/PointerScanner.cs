@@ -23,8 +23,20 @@ public static class PointerResolver
     public static ulong? CheckForWrite(GuestLayout layout, AddressEntry e, out string why)
     {
         why = "";
+        if (RootResolver.WriteGate(layout) is string gate) { why = gate; return null; }
         ulong at = e.Address;
-        if (e.Pointer != null)
+        if (e.Pointer != null && e.Owner is OwnerCheck owner)
+        {
+            // Some chains lead to other players' records: only count chains whose record carries the RTTS player's ID.
+            if (UserId(layout) is not ushort me) { why = "RTTS player not readable (loading?)"; return null; }
+            var mine = new[] { e.Pointer }.Concat(e.AltPointers ?? new())
+                .Where(p => OwnerId(layout, p, owner) == me).Select(p => Resolve(layout, p)).OfType<ulong>().ToList();
+            if (mine.Count == 0) { why = "no pointer leads to the RTTS player's record (loading?)"; return null; }
+            at = mine[0];
+            int agree = mine.Count(x => x == at);
+            if (agree < e.MinAgree || mine.Any(x => x != at)) { why = $"only {agree} of {e.MinAgree} required pointers agree (loading?)"; return null; }
+        }
+        else if (e.Pointer != null)
         {
             if (Resolve(layout, e.Pointer) is not ulong a) { why = "pointer does not resolve (loading?)"; return null; }
             at = a;
@@ -49,6 +61,9 @@ public static class PointerResolver
             var b = layout.Memory.ReadBytes(at + (ulong)(long)g.Offset, g.Length);
             if (b == null || b.Any(x => x < g.Min || x > g.Max)) { why = "the surrounding record does not look right (loading?)"; return null; }
         }
+        if (e.PitchSlot is int slot && Pitches.CheckSlot(layout, slot) is string pitch) { why = pitch; return null; }
+        // The tokens entry has no record guard: refuse when the current value is not a plausible token count.
+        if (TokenGuard.IsTokens(layout, e) && TokenGuard.CheckValue(layout, at) is string tokens) { why = tokens; return null; }
         return at;
     }
 
@@ -57,6 +72,19 @@ public static class PointerResolver
     {
         if (e.Pointer == null || CheckForWrite(layout, e, out _) is not ulong at || Resolve(layout, e.Pointer) is not ulong p) return null;
         return (long)(at - p);
+    }
+
+    /// <summary>The RTTS player's ID (player entry +98), or null while it can't be read.</summary>
+    public static ushort? UserId(GuestLayout layout) =>
+        PlayerTable.UserEntry(layout) is ulong u && layout.Memory.ReadBytes(u + 0x98, 2) is { } b ? BinaryPrimitives.ReadUInt16LittleEndian(b) : null;
+
+    /// <summary>The u16 ID in the record reached after <c>Depth</c> pointer reads of the chain, or null.</summary>
+    public static ushort? OwnerId(GuestLayout layout, PointerChain c, OwnerCheck o)
+    {
+        if (layout.Main == null || o.Depth < 1 || o.Depth > c.Offsets.Count) return null;
+        ulong? p = layout.Memory.ReadU64(layout.Main.Va + (ulong)c.BaseOffset);
+        for (int i = 1; i < o.Depth && p is ulong v && v != 0; i++) p = layout.Memory.ReadU64(v + (ulong)c.Offsets[i - 1]);
+        return p is ulong r && r != 0 && layout.Memory.ReadBytes(r + (ulong)o.IdOffset, 2) is { } b ? BinaryPrimitives.ReadUInt16LittleEndian(b) : null;
     }
 
     /// <summary>Follows [main+Base] -> [+o] ... -> +last. Null if any hop is unmapped.</summary>

@@ -9,6 +9,7 @@ using Microsoft.Win32;
 using ShowTrainer.Core;
 using ShowTrainer.Core.Infra;
 using ShowTrainer.Core.Native;
+using ShowTrainer.Core.Resolve;
 using ShowTrainer.Core.Scan;
 using ShowTrainer.Core.Session;
 
@@ -48,10 +49,10 @@ public partial class MainWindow : Window
         InitTargets();
         foreach (var l in Log.Snapshot()) LogBox.AppendText(l + "\n");
         Log.LineAdded += l => Dispatcher.BeginInvoke(() => { LogBox.AppendText(l + "\n"); LogBox.ScrollToEnd(); });
-        InitPlayers();
+        InitPlayers(); InitPerks();
         InitHistory();
         InitMemory();
-        _timer.Tick += (_, _) => { Tick(); RefreshRatings(); };
+        _timer.Tick += (_, _) => { Tick(); RefreshRatings(); RefreshPitchLabels(); ProbeSafety(); };
         _timer.Start();
         RefreshProcesses();
         if (ProcessCombo.Items.Count > 0) Attach();
@@ -67,7 +68,7 @@ public partial class MainWindow : Window
 
     private void RefreshProcesses_Click(object s, RoutedEventArgs e) => RefreshProcesses();
     private void Attach_Click(object s, RoutedEventArgs e) => Attach();
-    private void Detach_Click(object s, RoutedEventArgs e) { _ctx.Detach(); UpdateStatus(); }
+    private void Detach_Click(object s, RoutedEventArgs e) { _ctx.Detach(); UpdateStatus(); UpdateBackupState(); }
 
     private async void Redetect_Click(object s, RoutedEventArgs e)
     {
@@ -89,19 +90,26 @@ public partial class MainWindow : Window
     private void AfterDetect()
     {
         UpdateStatus();
+        UpdateBackupState();
         var l = _ctx.Layout;
         if (l == null) { StatusText.Text = "Guest memory not found - is the game booted? See Detection / Log."; return; }
         StatusText.Text = l.GameDetected ? "Game detected" : "Guest memory found but main module not identified";
         LoadProfileIfAvailable();
         CheckHistoryLaunch();
-        var warn = _session.CheckBuild(l);
-        if (warn != null) MessageBox.Show(warn, "Build mismatch", MessageBoxButton.OK, MessageBoxImage.Warning);
+        LoadPerks(keepEdits: true);
+        // On an unrecognised build the profile was moved onto the signature roots (LoadProfileIfAvailable), so its build ID differs on purpose.
+        var roots = ShowTrainer.Core.Resolve.RootResolver.For(l);
+        var warn = roots.Trust == ShowTrainer.Core.Resolve.RootTrust.Unverified ? null : _session.CheckBuild(l);
+        if (roots.Trust == ShowTrainer.Core.Resolve.RootTrust.Refused)
+            MessageBox.Show("This game version is not recognised, so nothing will resolve and every write is blocked.\n\n" + roots.Reason,
+                "Unknown game version", MessageBoxButton.OK, MessageBoxImage.Warning);
+        else if (warn != null) MessageBox.Show(warn, "Build mismatch", MessageBoxButton.OK, MessageBoxImage.Warning);
         // Addresses move between launches: re-resolve, and never restore a freeze automatically.
         _ctx.Freezer.Clear();
         foreach (var r in _entries)
         {
             r.Frozen = false;
-            bool ok = ShowTrainer.Core.Resolve.PointerResolver.Resolve(l, r.Entry, warn == null);
+            bool ok = ShowTrainer.Core.Resolve.PointerResolver.Resolve(l, r.Entry, warn == null && roots.Usable);
             r.Location = ok ? l.FormatAddress(r.Entry.Address) : "UNRESOLVED - re-scan";
             r.RefreshAddress();
         }
@@ -128,6 +136,7 @@ public partial class MainWindow : Window
             Log.Warn("Emulator process exited");
             _ctx.Detach();
             UpdateStatus();
+            UpdateBackupState();
             return;
         }
         var mem = _ctx.Layout?.Memory;
@@ -157,7 +166,7 @@ public partial class MainWindow : Window
     private bool PointerOk(EntryRow r, out string status)
     {
         var l = _ctx.Layout!;
-        if (_session.CheckBuild(l) != null) { status = "wrong game build"; return false; }
+        if (BuildWarning(l) != null) { status = "wrong game build"; return false; }
         if (ShowTrainer.Core.Resolve.PointerResolver.CheckForWrite(l, r.Entry, out status) is not ulong at) return false;
         if (at != r.Entry.Address) { r.Entry.Address = at; r.Location = l.FormatAddress(at); r.RefreshAddress(); }
         r.Entry.Resolved = true;
@@ -318,7 +327,7 @@ public partial class MainWindow : Window
     private bool ConfirmWrite(EntryRow r, string value)
     {
         if (!r.Entry.Resolved) { MessageBox.Show($"'{r.Name}' has no confirmed address for this launch. Re-scan it first."); return false; }
-        if (_ctx.Layout is { } lay && _session.CheckBuild(lay) is string mismatch) { MessageBox.Show(mismatch); return false; }
+        if (_ctx.Layout is { } lay && BuildWarning(lay) is string mismatch) { MessageBox.Show(mismatch); return false; }
         if (!EnsureBackup()) return false;
         try { ValueCodec.Parse(r.Kind, value); }
         catch { MessageBox.Show($"'{value}' is not a valid {r.Kind}."); return false; }
@@ -330,6 +339,25 @@ public partial class MainWindow : Window
         }
         if (r.Copy == CopyKind.Unknown && !r.VerifiedPersists)
             Log.Warn($"Writing '{r.Name}' whose copy type is unknown - verify after save + reload.");
+        return ConfirmTokens(r);
+    }
+
+    /// <summary>On a build the profile was not made for, the first token write or freeze of this attach shows the value the
+    /// trainer reads and asks whether it is the count shown in-game. A Yes is remembered until the next attach.</summary>
+    private bool ConfirmTokens(EntryRow r)
+    {
+        if (_ctx.Layout is not { } l || !TokenGuard.IsTokens(l, r.Entry) || !TokenGuard.NeedsConfirm(l)) return true;
+        if (TokenGuard.Current(l, r.Entry, out var why) is not int now) { MessageBox.Show($"Nothing was written to {r.Name}: {why}."); return false; }
+        if (MessageBox.Show($"This game version is not the one the trainer was made for, so the token field was found from the game's code.\n\n" +
+                $"The trainer reads {now} tokens.\n\nIs this the token count shown in-game?\n\n" +
+                "On this version the trainer can't see the Perks screen's own copy of the tokens, so change tokens only while that screen is closed.", "Check the token count",
+                MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+        {
+            Log.Warn($"Token count {now} not confirmed by the user; token writes stay refused");
+            MessageBox.Show("Nothing was written. Token writes stay off until the value matches the game.");
+            return false;
+        }
+        if (TokenGuard.Confirm(l, r.Entry, now) is string bad) { MessageBox.Show($"Nothing was written to {r.Name}: {bad}."); return false; }
         return true;
     }
 
@@ -349,7 +377,7 @@ public partial class MainWindow : Window
                 || (!r.VerifiedPersists && MessageBox.Show($"{r.Name} is not proven to survive a save and reload. Freeze it anyway?", "Untested value", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes))
             { cb.IsChecked = false; return; }
             r.Entry.FreezeValue = value;
-            _ctx.Freezer.Freeze(r.Entry, value);
+            if (_ctx.Freezer.Freeze(r.Entry, value) is string why) { MessageBox.Show($"{r.Name} was not frozen: {why}."); cb.IsChecked = false; return; }
             r.Frozen = true;
         }
         else

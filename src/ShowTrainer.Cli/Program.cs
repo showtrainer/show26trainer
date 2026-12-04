@@ -14,7 +14,7 @@ Log.EchoToConsole = args.Contains("-v");
 var argv = args.Where(a => a != "-v").ToList();
 string sessionPath = Opt("--session") ?? Path.Combine(AppContext.BaseDirectory, "sessions", "cli.json");
 string? Opt(string name) { int i = argv.IndexOf(name); if (i < 0 || i + 1 >= argv.Count) return null; var v = argv[i + 1]; argv.RemoveRange(i, 2); return v; }
-string? scopeOpt = Opt("--scope"), alignOpt = Opt("--align"), pidOpt = Opt("--pid"), tolOpt = Opt("--tol");
+string? scopeOpt = Opt("--scope"), alignOpt = Opt("--align"), pidOpt = Opt("--pid"), tolOpt = Opt("--tol"), confirmTokensOpt = Opt("--confirm-tokens");
 
 if (argv.Count == 0) { Usage(); return 1; }
 var cmd = argv[0].ToLowerInvariant();
@@ -23,6 +23,7 @@ if (cmd == "list")
     foreach (var c in HostProcess.FindCandidates()) Console.WriteLine($"{c.Pid,6} {c.Name,-12} \"{c.WindowTitle}\" {c.Path}");
     return 0;
 }
+if (cmd == "sigtest") return SigTest.Run(argv.Skip(1).ToList()); // offline: needs no running game
 
 using var ctx = new TrainerContext();
 try { ctx.Attach(pidOpt != null ? int.Parse(pidOpt) : null, s => { if (cmd == "detect") Console.WriteLine("  " + s); }); }
@@ -31,7 +32,21 @@ var layout = ctx.Layout;
 if (layout == null) { Console.Error.WriteLine("Guest memory not found (is a game running?). Run 'detect' for details."); return 3; }
 
 var session = File.Exists(sessionPath) ? TrainerSession.Load(sessionPath) : new TrainerSession();
-var warn = session.CheckBuild(layout); if (warn != null) Console.WriteLine("WARNING: " + warn);
+// Every write backs up the save first (once per run); --backed-up says you already did and skips it.
+if (argv.Contains("--backed-up")) ctx.Backup?.Skip("--backed-up given on the command line");
+else if (ctx.Backup != null) ctx.Backup.BackedUp += dir => Console.WriteLine($"Save backed up automatically before the first write: {dir}");
+var warn = session.CheckBuild(layout);
+var roots = RootResolver.For(layout);
+if (warn != null && roots.Trust == RootTrust.Unverified)
+{
+    // Another game build, but every root signature matched once: move the session's chains onto them (in memory only).
+    // The session's own build ID is then expected to differ; every write still passes RootResolver.WriteGate.
+    if (cmd is "check" or "set") RootResolver.Rebase(session, roots);
+    Console.WriteLine($"Unverified game version {layout.BuildId?[..16]}: using signature roots. Writes need the RTTS player and stats owner checks to pass.");
+    warn = null;
+}
+if (warn != null) Console.WriteLine("WARNING: " + warn);
+if (roots.Trust == RootTrust.Refused && cmd != "sigcheck") Console.WriteLine("WARNING: game version not recognised: " + roots.Reason);
 
 switch (cmd)
 {
@@ -88,6 +103,45 @@ switch (cmd)
             Console.WriteLine($"{va + (ulong)i:X10}  {BitConverter.ToString(b, i, Math.Min(16, b.Length - i)).Replace('-', ' ')}");
         break;
     }
+    case "sigcheck": // sigcheck: each static root by profile offset and by code signature, and whether they agree (read-only)
+    {
+        Console.WriteLine($"Build:     {layout.BuildId?[..16] ?? "?"}   profile: {roots.ProfilePath ?? "none"}");
+        Console.WriteLine($"Roots:     {roots.Trust} - {roots.Reason}");
+        Console.WriteLine();
+        Console.WriteLine($"{"Root",-10} {"By offset",-14} {"By signature",-14} {"Code at",-14} Result");
+        var names = roots.ProfileOffsets.Keys.Concat(roots.Signatures.Select(h => h.Name)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        int bad = 0;
+        foreach (var n in names)
+        {
+            long? po = roots.ProfileOffsets.TryGetValue(n, out var x) ? x : null;
+            var h = roots.Signatures.FirstOrDefault(s => s.Name.Equals(n, StringComparison.OrdinalIgnoreCase));
+            string at = h?.MatchVa is ulong m && layout.Main != null ? $"main+{m - layout.Main.Va:X}" : "-";
+            if (h?.Field == true)
+            {
+                // A field signature: the offset inside a root's record, e.g. tokenfield = "field +12C0 (profile +12C0)".
+                string fr = h.Error != null ? "FAILED: " + h.Error + (roots.Trust == RootTrust.Unverified ? " (only this field is off)" : "")
+                    : roots.Trust == RootTrust.Known ? (h.Offset == po ? "agree" : "DISAGREE") : "signature used (unverified build)";
+                if (h.Error != null || (roots.Trust == RootTrust.Known && h.Offset != po)) bad++;
+                Console.WriteLine($"{n,-10} {(h.Offset is long fo ? $"field +{fo:X}" : "field ?")} (profile {(po is long p2 ? $"+{p2:X}" : "?")})   code at {at}   {fr}");
+                continue;
+            }
+            string Fmt(long? o) => o is long v ? $"main+{v:X}" : "-";
+            string result = h == null ? "no signature" : h.Error != null ? "FAILED: " + h.Error
+                : roots.Trust == RootTrust.Known ? (h.Offset == po ? "agree" : "DISAGREE") : "signature used (unverified build)";
+            if (h == null || h.Error != null || (roots.Trust == RootTrust.Known && h.Offset != po)) bad++;
+            Console.WriteLine($"{n,-10} {(roots.Trust == RootTrust.Known ? Fmt(po) : "-"),-14} {Fmt(h?.Offset),-14} {at,-14} {result}");
+        }
+        Console.WriteLine();
+        Console.WriteLine(roots.Usable ? "In use: " + string.Join("  ", roots.Offsets.Select(kv => $"{kv.Key}=main+{kv.Value:X}").Concat(roots.Fields.Select(kv => $"{kv.Key}=+{kv.Value:X}"))) : "No roots in use: every pointer stays unresolved and writes are refused.");
+        if (roots.Usable)
+        {
+            var ps = TokenGuard.PerkScreen(layout);
+            Console.WriteLine(!ps.Detectable ? "Perks screen: not detectable on this build (token writes can't update its copy; leave that screen first)"
+                : ps.Problem ?? (ps.Copy is ulong pc ? $"Perks screen: open; its token copy at {pc:X} = {ValueCodec.Format(ValueKind.Int16, layout.Memory.ReadBytes(pc, 2) ?? new byte[2])} (token writes update it too)" : "Perks screen: closed"));
+        }
+        if (bad > 0) return 6;
+        break;
+    }
     case "check": // would each saved entry be writable right now? (no writes)
         foreach (var e in session.Entries)
         {
@@ -99,10 +153,23 @@ switch (cmd)
     case "set": // set <entry name> <value> --backed-up
     {
         if (warn != null) { Console.Error.WriteLine("Refused: wrong game build."); return 5; }
-        if (!argv.Contains("--backed-up")) { Console.Error.WriteLine("Refused: back up your save, then add --backed-up."); return 5; }
         var e = session.Entries.Single(x => x.Name.Equals(argv[1], StringComparison.OrdinalIgnoreCase));
         double v = ValueCodec.ParseDouble(argv[2]);
         if (v < (e.Min ?? v) || v > (e.Max ?? v)) { Console.Error.WriteLine($"Refused: outside {e.Min}..{e.Max}."); return 5; }
+        if (TokenGuard.IsTokens(layout, e) && TokenGuard.NeedsConfirm(layout))
+        {
+            // Unverified build: the token count read now must be the one the user sees in-game (--confirm-tokens N).
+            if (TokenGuard.Current(layout, e, out var tw) is not int now) { Console.WriteLine("REFUSED: " + tw); return 5; }
+            if (confirmTokensOpt == null)
+            {
+                Console.Error.WriteLine($"Refused: unverified game version. The trainer reads {now} tokens. Check the token count in-game; if it is {now}, run again with --confirm-tokens {now}.");
+                Console.Error.WriteLine("Leave the Perks screen first: on this version the trainer can't see that screen's own copy of the tokens.");
+                return 5;
+            }
+            if (!int.TryParse(confirmTokensOpt, out var shown)) { Console.Error.WriteLine("Refused: --confirm-tokens needs a number."); return 5; }
+            if (TokenGuard.Confirm(layout, e, shown) is string bad) { Console.WriteLine("REFUSED: " + bad); return 5; }
+            Console.WriteLine($"Token count {now} confirmed for this run.");
+        }
         var why = ctx.Freezer.Write(e, argv[2]);
         Console.WriteLine(why == null ? "written" : "REFUSED: " + why);
         if (why != null) return 5;
@@ -174,6 +241,7 @@ switch (cmd)
         {
             Console.WriteLine($"{p.Name} ({p.Position}, overall {PT.Read(layout, p, PT.Fields[0])}){(PT.IsUser(layout, p) ? "  [your RTTS player]" : "")}  entry {p.Entry:X10}");
             if (PT.ReadInfo(layout, p) is { } info) Console.WriteLine("  " + string.Join("  ", info.Select(x => $"{x.Name} {x.Value}")));
+            Console.WriteLine("  Pitches: " + Pitches.Describe(layout, p));
             foreach (var g in PT.EntryFields.GroupBy(f => f.Group))
                 Console.WriteLine($"  {g.Key}: " + (g.All(f => f.IsFlag)
                     ? string.Join(", ", g.Where(f => PT.Read(layout, p, f) == 1).Select(f => f.Name)) is { Length: > 0 } on ? on : "none"
@@ -184,7 +252,6 @@ switch (cmd)
     case "pset": // pset "<full name>" "<rating or setting>" <value> --backed-up
     {
         if (warn != null) { Console.Error.WriteLine("Refused: wrong game build."); return 5; }
-        if (!argv.Contains("--backed-up")) { Console.Error.WriteLine("Refused: back up your save, then add --backed-up."); return 5; }
         if (OnePlayer(argv[1]) is not { } p) return 5;
         string? why;
         if (PT.Fields.SingleOrDefault(x => x.Name.Equals(argv[2], StringComparison.OrdinalIgnoreCase)) is { } f)
@@ -230,7 +297,6 @@ switch (cmd)
         foreach (var d in diff) Console.WriteLine($"  {d.Field,-28} now {d.NowText,-10} snapshot {d.ThenText}");
         if (cmd == "pdiff" || diff.Count == 0) break;
         if (warn != null) { Console.Error.WriteLine("Refused: wrong game build."); return 5; }
-        if (!argv.Contains("--backed-up")) { Console.Error.WriteLine("Refused: back up your save, then add --backed-up."); return 5; }
         var err = snap.Restore(layout, p, Remembering(), out var written);
         Console.WriteLine(err == null ? $"restored {written} value(s)" : $"STOPPED after {written}: {err}");
         if (err != null) return 5;
@@ -339,7 +405,7 @@ switch (cmd)
         Console.WriteLine($"{found} hit(s)");
         break;
     }
-    case "seq": // seq <stride 1|2|4> <v1,v2,?,...> [max]: heap places holding these values in a row, each element <stride> bytes, ? = any (read-only)
+    case "seq": // seq <stride> <v1,v2,?,...> [max]: heap places holding these values in a row, elements <stride> bytes apart (2/4: u16/u32, other: one byte), ? = any (read-only)
     {
         int st = int.Parse(argv[1]);
         var pat = argv[2].Split(',').Select(t => t.Trim() == "?" ? (long?)null : long.Parse(t)).ToArray();
@@ -352,8 +418,8 @@ switch (cmd)
                 int len = (int)Math.Min((1UL << 20) + (ulong)span, seg.Size - off);
                 var buf = new byte[len];
                 if (!layout.Memory.Process.Read(seg.Host + off, buf)) continue;
-                long V(int i) => st == 1 ? buf[i] : st == 2 ? BitConverter.ToUInt16(buf, i) : BitConverter.ToUInt32(buf, i);
-                for (int i = 0; i + span <= len && i < (1 << 20) && found < max; i += st)
+                long V(int i) => st == 2 ? BitConverter.ToUInt16(buf, i) : st == 4 ? BitConverter.ToUInt32(buf, i) : buf[i]; // stride 1 or > 4: one byte per element
+                for (int i = 0; i + span <= len && i < (1 << 20) && found < max; i += st is 2 or 4 ? st : 1)
                 {
                     if (V(i + first * st) != pat[first]) continue;
                     bool ok = true;
@@ -362,6 +428,106 @@ switch (cmd)
                     found++;
                     ulong va = seg.Va + off + (ulong)i;
                     Console.WriteLine($"{layout.FormatAddress(va)}  " + string.Join(" ", Enumerable.Range(-4, pat.Length + 8).Select(k => i + k * st).Where(j => j >= 0 && j + st <= len).Select(j => V(j).ToString())));
+                }
+            }
+        Console.WriteLine($"{found} hit(s)");
+        break;
+    }
+    case "bitpack": // bitpack <bits per value> <index of first value> <v1,v2,?,...> [max]: heap arrays of packed little-endian bit fields,
+                    // starting on a byte boundary, where element <index>+k holds vk (read-only)
+    {
+        int w = int.Parse(argv[1]), first = int.Parse(argv[2]);
+        var pat = argv[3].Split(',').Select(t => t.Trim() == "?" ? (int?)null : int.Parse(t)).ToArray();
+        int max = argv.Count > 4 ? int.Parse(argv[4]) : 30, found = 0;
+        int span = ((first + pat.Length) * w + 7) / 8 + 8;
+        ulong mask = (1UL << w) - 1;
+        int anchor = Enumerable.Range(0, pat.Length).Where(k => pat[k] != null).OrderByDescending(k => pat[k]).First();
+        layout.Memory.Refresh();
+        foreach (var seg in layout.Memory.Segments.Where(x => x.Va >= layout.HeapBase && x.Va < layout.HeapBase + layout.HeapSize))
+            for (ulong off = 0; off < seg.Size && found < max; off += 1 << 20)
+            {
+                int len = (int)Math.Min((1UL << 20) + (ulong)span, seg.Size - off);
+                var buf = new byte[len];
+                if (!layout.Memory.Process.Read(seg.Host + off, buf)) continue;
+                int Get(int s, int idx) { int bit = idx * w; return (int)((BitConverter.ToUInt64(buf, s + (bit >> 3)) >> (bit & 7)) & mask); }
+                for (int s = 0; s + span <= len && s < (1 << 20) && found < max; s++)
+                {
+                    if (Get(s, first + anchor) != pat[anchor]) continue;
+                    bool ok = true;
+                    for (int k = 0; k < pat.Length && ok; k++) if (pat[k] is int v && Get(s, first + k) != v) ok = false;
+                    if (!ok) continue;
+                    found++;
+                    Console.WriteLine($"{layout.FormatAddress(seg.Va + off + (ulong)s),-28} " + string.Join(" ", Enumerable.Range(0, Math.Min(first + pat.Length + 4, 70)).Select(i => Get(s, i).ToString())));
+                }
+            }
+        Console.WriteLine($"{found} hit(s)");
+        break;
+    }
+    case "perks": // perks: every RTTS perk's level and upgrade slots (read-only)
+    {
+        if (PerkTable.Read(layout, out var why) is not byte[] t) { Console.Error.WriteLine($"Perk table not readable: {why}"); return 6; }
+        Console.WriteLine($"Perk table at {layout.FormatAddress(PerkTable.Locate(layout, out _)!.Value)}");
+        for (int i = 0; i < PerkTable.Count; i++)
+        {
+            int lv = PerkTable.Level(t, i);
+            Console.WriteLine($"{i,2} {PerkTable.Category(i),-11} {PerkTable.Names[i],-24} {(lv == 5 ? "Mastered" : $"Level {lv}"),-9} {BitConverter.ToString(t, i * 4, 4).Replace('-', ' ')}");
+        }
+        break;
+    }
+    case "perkset": // perkset "<perk name or id>" <s1,s2,s3,s4 hex, ff = empty> --backed-up: set one perk's upgrade slots (guarded write)
+    {
+        if (warn != null) { Console.Error.WriteLine("Refused: wrong game build."); return 5; }
+        if (PerkTable.Find(argv[1]) is not int id) { Console.Error.WriteLine($"No perk named {argv[1]}"); return 6; }
+        var slots = argv[2].Split(',').Select(x => Convert.ToByte(x.Trim(), 16)).ToArray();
+        if (PerkTable.Read(layout, out var why) is not byte[] t) { Console.Error.WriteLine($"Refused: {why}"); return 6; }
+        Console.WriteLine($"{PerkTable.Names[id]}: {BitConverter.ToString(t, id * 4, 4).Replace('-', ' ')} (Level {PerkTable.Level(t, id)})");
+        if (PerkTable.WriteSlots(layout, id, slots) is string err) { Console.Error.WriteLine($"Refused: {err}"); return 6; }
+        var now = PerkTable.Read(layout, out _)!;
+        var diff = Enumerable.Range(0, now.Length).Where(k => now[k] != t[k]).ToList();
+        Console.WriteLine($"{PerkTable.Names[id]}: {BitConverter.ToString(now, id * 4, 4).Replace('-', ' ')} (Level {PerkTable.Level(now, id)}); bytes changed in the table: {diff.Count} (all within this perk: {diff.All(k => k / 4 == id)})");
+        break;
+    }
+    case "peek": // peek <file>: each line "VA LEN" (hex VA, decimal length) -> "VA hex bytes" (read-only)
+    {
+        layout.Memory.Refresh();
+        foreach (var line in File.ReadAllLines(argv[1]))
+        {
+            var p = line.Split(' ', StringSplitOptions.RemoveEmptyEntries); if (p.Length < 2) continue;
+            var b = layout.Memory.ReadBytes(Hex(p[0]), int.Parse(p[1]));
+            Console.WriteLine($"{p[0]} " + (b == null ? "unmapped" : BitConverter.ToString(b).Replace('-', ' ')));
+        }
+        break;
+    }
+    case "seqany": // seqany <max stride> <v1,v2,?,...> [max]: like seq with one byte per element, trying every stride 1..max in one pass (read-only)
+    {
+        int maxSt = int.Parse(argv[1]);
+        var pat = argv[2].Split(',').Select(t => t.Trim() == "?" ? (int?)null : int.Parse(t)).ToArray();
+        int max = argv.Count > 3 ? int.Parse(argv[3]) : 50, found = 0, span = pat.Length * maxSt;
+        // Anchor on the known element whose value is rarest in a sample (values 0/1 are everywhere).
+        int anchor = Enumerable.Range(0, pat.Length).Where(k => pat[k] != null).OrderByDescending(k => pat[k]).First();
+        layout.Memory.Refresh();
+        foreach (var seg in layout.Memory.Segments.Where(x => x.Va >= layout.HeapBase && x.Va < layout.HeapBase + layout.HeapSize))
+            for (ulong off = 0; off < seg.Size && found < max; off += 1 << 20)
+            {
+                int pre = (int)Math.Min(off, (ulong)span);
+                int len = (int)Math.Min((1UL << 20) + (ulong)(pre + span), seg.Size - off + (ulong)pre);
+                var buf = new byte[len];
+                if (!layout.Memory.Process.Read(seg.Host + off - (ulong)pre, buf)) continue;
+                byte av = (byte)pat[anchor]!.Value;
+                for (int i = pre; i < pre + (1 << 20) && i < len && found < max; i++)
+                {
+                    if (buf[i] != av) continue;
+                    for (int st = 1; st <= maxSt && found < max; st++)
+                    {
+                        int b0 = i - anchor * st;
+                        if (b0 < 0 || b0 + (pat.Length - 1) * st >= len) continue;
+                        bool ok = true;
+                        for (int k = 0; k < pat.Length && ok; k++) if (pat[k] is int w && buf[b0 + k * st] != w) ok = false;
+                        if (!ok) continue;
+                        found++;
+                        ulong va = seg.Va + off - (ulong)pre + (ulong)b0;
+                        Console.WriteLine($"{layout.FormatAddress(va),-28} stride {st,3}  " + string.Join(" ", Enumerable.Range(0, pat.Length).Select(k => buf[b0 + k * st].ToString())));
+                    }
                 }
             }
         Console.WriteLine($"{found} hit(s)");
@@ -376,7 +542,6 @@ switch (cmd)
         foreach (var x in st) Console.WriteLine($"  {x.Edit.Player,-22} {x.Edit.Field,-26} yours {PT.DescribeField(x.Edit.Field, x.Edit.Value),-6} original {PT.DescribeField(x.Edit.Field, x.Edit.Original),-6} {x.State}");
         if (!argv.Contains("--reapply")) break;
         if (warn != null) { Console.Error.WriteLine("Refused: wrong game build."); return 5; }
-        if (!argv.Contains("--backed-up")) { Console.Error.WriteLine("Refused: back up your save, then add --backed-up."); return 5; }
         var (n, err) = mem.Reapply(layout, st, Remembering());
         Console.WriteLine(err == null ? $"re-applied {n}" : $"STOPPED after {n}: {err}");
         if (err != null) return 5;
@@ -392,6 +557,21 @@ switch (cmd)
     case "segments":
         foreach (var s in layout.Memory.Segments) Console.WriteLine(s);
         break;
+    case "dumpmain": // dumpmain <file.bin>: main's module image, plus <file.bin>.json with its VA, MOD0 offset, size and build (read-only; input for tools/sigfind.py)
+    {
+        var m = layout.Main ?? throw new InvalidOperationException("Main module not found.");
+        var img = new byte[m.Size];
+        int missing = 0;
+        for (ulong o = 0; o < m.Size; o += 0x1000)
+            if (!layout.Memory.Read(m.Va + o, img.AsSpan((int)o, (int)Math.Min(0x1000UL, m.Size - o)))) missing++;
+        File.WriteAllBytes(argv[1], img);
+        File.WriteAllText(argv[1] + ".json", System.Text.Json.JsonSerializer.Serialize(new
+        {
+            Va = $"{m.Va:X}", Mod0 = $"{m.Mod0Va - m.Va:X}", Size = $"{m.Size:X}", Build = m.BuildId, TitleId = layout.TitleId,
+        }, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+        Console.WriteLine($"main {m.Va:X} size {m.Size:X} MOD0 +{m.Mod0Va - m.Va:X} build {m.BuildId?[..16]} -> {argv[1]}" + (missing > 0 ? $" ({missing} unreadable pages left as zeros)" : ""));
+        break;
+    }
     default:
         Usage(); return 1;
 }
@@ -449,18 +629,23 @@ usage: showtrainer-cli <command> [args] [--session file] [--pid n] [-v]
   next  <exact|changed|unchanged|increased|decreased|increasedby|decreasedby|between> [v1] [v2]
   results [n]                                show results with live values
   read <va> <kind>
+  sigcheck                                   static roots by profile offset and by code signature (no writes)
+  sigtest [main.bin] [profile.json]          offline: decoder self-test, then every profile signature on a dumpmain file
+  dumpmain <file.bin>                        main's image + <file>.json (for tools/sigfind.py; no writes)
   check                                      test every saved entry (no writes)
-  set <entry name> <value> --backed-up       guarded write to a saved entry
+  set <entry name> <value> [--backed-up]     guarded write to a saved entry
+      [--confirm-tokens N]                   unverified build: N = the token count shown in-game (must equal the value read)
   hexdump <va> [len] | segments
   players <name part>                        find players, show ratings
   pinfo <name part>                          positions, role, two-way, quirks
-  pset "<full name>" "<field>" <value> --backed-up   guarded write: a rating (0-99) or a setting
+  pset "<full name>" "<field>" <value> [--backed-up] guarded write: a rating (0-99) or a setting
                                              e.g. "Quirk: Dead Red" on, "Pitching role" CP, "Secondary RF" 1
   psnap "<full name>" [file]                 save a player's ratings and settings
   pdiff "<full name>" <file>                 compare with a snapshot (no writes)
-  prestore "<full name>" <file> --backed-up  write a snapshot's values back
+  prestore "<full name>" <file> [--backed-up] write a snapshot's values back
   leaguesnap <file> | leaguediff <file> [n]  snapshot every player / list who changed since
   leaguecsv <file.csv>                       every player's ratings and settings as CSV
-  myedits [--reapply --backed-up]            remembered player edits (shared with the app); re-apply ones the game changed
+  myedits [--reapply [--backed-up]]          remembered player edits (shared with the app); re-apply ones the game changed
 kinds: byte int16 int32 int64 float double
+writes back up the save automatically (once per run) and are refused if that fails; --backed-up skips the backup
 """);

@@ -17,6 +17,9 @@ ap.add_argument("--cost", type=int, default=1, help="token cost of every upgrade
 ap.add_argument("--keep-unlock-type", action="store_true",
                 help="only lower unlock values; by default every requirement becomes 'Speed attribute >= 1' (type 5, option 12), "
                      "because records, awards and minors-only events can't be made easier by lowering their value")
+ap.add_argument("--loose-conditions", action="store_true",
+                help="every condition starts at the last step of its own row (as if fully upgraded), e.g. '0 outs' -> 'any out', "
+                     "'this inning and later: 8' -> 6. Uses only values the game already lists for that condition")
 a = ap.parse_args()
 
 raw = open(a.src, "rb").read()
@@ -58,6 +61,14 @@ def fix_perk(m):
         blk = blk[:i + len(old)] + f'{nl}{ind}<Effect id="{eid}" strength="{int(st) + 10}"/>' + blk[i + len(old):]
         changes.append(f"{name}: effect level {len(effects) + 1} added ({int(st) + 10})")
 
+    if a.loose_conditions:
+        # TriggerParameter rows hold one value per upgrade count of that condition; give every count the final value.
+        def loosen(tp):
+            s = tp.group(0); lv = re.findall(r'<Level id="(\d+)"/>', s)
+            return re.sub(r'<Level id="\d+"/>', f'<Level id="{lv[-1]}"/>', s) if lv else s
+        before = blk
+        blk = re.sub(r'<TriggerParameter>.*?</TriggerParameter>', loosen, blk, flags=re.S)
+        if blk != before: changes.append(f"{name}: conditions start loosest")
     if a.boost != 1:
         def boost(e):
             v = min(a.cap, int(round(int(e.group(2)) * a.boost / 5.0)) * 5)

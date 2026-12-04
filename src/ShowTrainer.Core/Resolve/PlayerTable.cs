@@ -39,7 +39,7 @@ public sealed record PlayerRef(ulong Entry, ulong Ratings, string Name, byte Pri
 public static class PlayerTable
 {
     public const int Stride = 0xB0;
-    private const long UserRoot = 0x3A88798, UserEntryOffset = 0x1E98;
+    private const long UserEntryOffset = 0x1E98; // [[main+root "rtts"]+1E98]; the root is main+3A88798 on v1.0.20
     private const int Before = 4500, After = 1500; // the table spans roughly 3,150 rows before the RTTS player
 
     public static readonly RatingField[] Fields =
@@ -111,11 +111,12 @@ public static class PlayerTable
     }
 
     public static ulong? UserEntry(GuestLayout l) =>
-        l.Main == null ? null : PointerResolver.Resolve(l, new PointerChain { BaseOffset = UserRoot, Offsets = { UserEntryOffset, 0 } });
+        l.Main == null || RootResolver.Root(l, RootNames.Rtts) is not long root ? null
+            : PointerResolver.Resolve(l, new PointerChain { BaseOffset = root, Offsets = { UserEntryOffset, 0 } });
 
     private static string Text(byte[] b, int at) { int n = Array.IndexOf(b, (byte)0, at, 16); return Encoding.Latin1.GetString(b, at, (n < 0 ? at + 16 : n) - at); }
 
-    private static PlayerRef? Parse(GuestLayout l, byte[] row, ulong entry)
+    internal static PlayerRef? Parse(GuestLayout l, byte[] row, ulong entry)
     {
         static bool Letter(byte c) => c is >= 0x41 and <= 0x5A;
         if (!Letter(row[0x50]) || !Letter(row[0x60])) return null;
@@ -181,6 +182,10 @@ public static class PlayerTable
 
     public static string DescribeField(string label, int value) => FindField(label).Setting is { } e ? e.Describe(value) : value.ToString();
 
+    /// <summary>The RTTS player as a parsed table row, or null while loading.</summary>
+    public static PlayerRef? User(GuestLayout l) =>
+        UserEntry(l) is ulong e && l.Memory.ReadBytes(e, Stride) is { } row ? Parse(l, row, e) : null;
+
     /// <summary>The RTTS player's name, used to keep edit memory per career. Null while loading.</summary>
     public static string? UserName(GuestLayout l) =>
         UserEntry(l) is ulong e && l.Memory.ReadBytes(e, Stride) is { } row && Parse(l, row, e) is { } p ? p.Name : null;
@@ -193,6 +198,11 @@ public static class PlayerTable
     /// <summary>Guarded single-byte write. Returns null on success, else why nothing was written.</summary>
     public static string? Write(GuestLayout l, PlayerRef p, RatingField f, int value, EditHistory? history = null)
     {
+        lock (WriteLock.Gate) return WriteLocked(l, p, f, value, history);
+    }
+
+    private static string? WriteLocked(GuestLayout l, PlayerRef p, RatingField f, int value, EditHistory? history)
+    {
         if (value is < 0 or > 99) return "ratings must be 0..99";
         l.Memory.Refresh();
         if (Recheck(l, p, out var why) == null) return why;
@@ -203,6 +213,11 @@ public static class PlayerTable
 
     /// <summary>Guarded masked write to the player entry: only the field's bits change. Returns null on success, else why nothing was written.</summary>
     public static string? Write(GuestLayout l, PlayerRef p, EntryField f, int value, EditHistory? history = null)
+    {
+        lock (WriteLock.Gate) return WriteLocked(l, p, f, value, history);
+    }
+
+    private static string? WriteLocked(GuestLayout l, PlayerRef p, EntryField f, int value, EditHistory? history)
     {
         if (value < 0 || value > f.MaxValue) return $"{f.Name} must be 0..{f.MaxValue}";
         l.Memory.Refresh();
@@ -217,6 +232,8 @@ public static class PlayerTable
     private static string? WriteByte(GuestLayout l, PlayerRef p, ulong at, byte old, byte now, string field, string oldText, string newText, EditHistory? history, int oldValue, int newValue)
     {
         if (old == now) return null;
+        if (RootResolver.WriteGate(l) is string gate) return gate;
+        if (AutoBackup.Gate() is string nb) return nb;
         bool ok = l.Memory.Write(at, new[] { now }) && l.Memory.ReadBytes(at, 1) is [var back] && back == now;
         Log.Info($"Player write {p.Name} {field} = {newText} ({old:X2} -> {now:X2} at {at:X10}): {(ok ? "ok" : "failed")}");
         if (!ok) return "memory write failed or did not read back";

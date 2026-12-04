@@ -36,7 +36,11 @@ public sealed class EntryRow : Notify
     public AddressEntry Entry { get; }
     public EntryRow(AddressEntry e) { Entry = e; }
 
-    public string Name { get => Entry.Name; set { Entry.Name = value; Raise(nameof(Name)); } }
+    public string Name { get => Entry.Name; set { Entry.Name = value; Raise(nameof(Name)); Raise(nameof(DisplayName)); } }
+    private string? _pitch;
+    /// <summary>Targets grid name: pitch-slot entries add the live pitch type, e.g. "Pitch 2 break – Slider".</summary>
+    public string DisplayName => _pitch == null ? Entry.Name : $"{Entry.Name} – {_pitch}";
+    public void SetPitch(string? pitch) { if (_pitch == pitch) return; _pitch = pitch; Raise(nameof(DisplayName)); }
     public string Category { get => Entry.Category; set { Entry.Category = value; Raise(nameof(Category)); } }
     public ValueKind Kind { get => Entry.Kind; set { Entry.Kind = value; Raise(nameof(Kind)); } }
     public CopyKind Copy { get => Entry.Copy; set { Entry.Copy = value; Raise(nameof(Copy)); } }

@@ -23,6 +23,8 @@ public sealed class GuestLayout
     public string? TitleId { get; set; }
     public string? GameTitle { get; set; }
     public List<string> DetectionLog { get; } = new();
+    /// <summary>The static roots in main for this launch, and how far to trust them (set after detection).</summary>
+    public Resolve.GameRoots? Roots { get; set; }
 
     public bool GameDetected => Main != null;
 

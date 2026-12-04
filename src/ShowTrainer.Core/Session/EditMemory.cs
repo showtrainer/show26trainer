@@ -30,6 +30,8 @@ public sealed class EditMemory
     public List<RememberedEdit> Edits { get; set; } = new();
 
     [System.Text.Json.Serialization.JsonIgnore] public string? Path { get; private set; }
+    /// <summary>Edits are recorded from background jobs as well as the UI thread.</summary>
+    private readonly object _gate = new();
 
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
 
@@ -45,6 +47,11 @@ public sealed class EditMemory
 
     public void Save()
     {
+        lock (_gate) SaveLocked();
+    }
+
+    private void SaveLocked()
+    {
         if (Path == null) return;
         Directory.CreateDirectory(System.IO.Path.GetDirectoryName(Path)!);
         var tmp = Path + ".tmp";
@@ -55,20 +62,25 @@ public sealed class EditMemory
     /// <summary>Records a write (or an undo, which is a write back). An edit that returns to the game's original value is forgotten.</summary>
     public void Remember(string player, string field, int oldValue, int newValue)
     {
-        var e = Edits.FirstOrDefault(x => x.Player == player && x.Field == field);
-        if (e == null) { if (oldValue != newValue) Edits.Add(new RememberedEdit { Player = player, Field = field, Original = oldValue, Value = newValue, When = DateTime.Now }); }
-        else if (newValue == e.Original) Edits.Remove(e);
-        else { e.Value = newValue; e.When = DateTime.Now; }
-        Save();
+        lock (_gate)
+        {
+            var e = Edits.FirstOrDefault(x => x.Player == player && x.Field == field);
+            if (e == null) { if (oldValue != newValue) Edits.Add(new RememberedEdit { Player = player, Field = field, Original = oldValue, Value = newValue, When = DateTime.Now }); }
+            else if (newValue == e.Original) Edits.Remove(e);
+            else { e.Value = newValue; e.When = DateTime.Now; }
+            SaveLocked();
+        }
     }
 
-    public void Forget(IEnumerable<RememberedEdit> edits) { foreach (var e in edits.ToList()) Edits.Remove(e); Save(); }
+    public void Forget(IEnumerable<RememberedEdit> edits) { lock (_gate) { foreach (var e in edits.ToList()) Edits.Remove(e); SaveLocked(); } }
 
     /// <summary>Where each edit stands now. <paramref name="all"/> is one PlayerTable.All read (names must be unique to be matched).</summary>
     public List<EditStatus> Status(GuestLayout l, List<PlayerRef> all)
     {
         var byName = all.GroupBy(p => p.Name).ToDictionary(g => g.Key, g => g.ToList());
-        return Edits.OrderBy(e => e.Player).ThenBy(e => e.Field).Select(e =>
+        List<RememberedEdit> edits;
+        lock (_gate) edits = Edits.ToList();
+        return edits.OrderBy(e => e.Player).ThenBy(e => e.Field).Select(e =>
         {
             if (!byName.TryGetValue(e.Player, out var ps)) return new EditStatus(e, null, null, "player not found (loading, or left the league?)");
             if (ps.Count > 1) return new EditStatus(e, null, null, $"{ps.Count} players share this name; edit them by hand");

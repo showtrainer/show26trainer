@@ -69,46 +69,71 @@ public partial class MainWindow
         return m.Status(l, all);
     }
 
-    private void MemoryRefresh_Click(object s, RoutedEventArgs e) => RefreshMemory();
+    private void MemoryRefresh_Click(object s, RoutedEventArgs e) => _ = RefreshMemory();
 
-    private void RefreshMemory()
+    /// <summary>Reads every remembered edit's live value in the background, then fills the grid. Returns the status list, or null.</summary>
+    private async Task<List<EditStatus>?> RefreshMemory()
     {
-        var st = MemoryStatusNow(out var why);
-        if (st == null) { MemoryStatus.Text = why; return; }
+        var (ok, r) = await RunJob("Check edits", (ct, p) =>
+        {
+            p.Report("Checking remembered edits against the game...");
+            return (St: MemoryStatusNow(out var why), Why: why);
+        });
+        if (!ok) return null;
+        if (r.St == null) { MemoryStatus.Text = r.Why; return null; }
+        var st = r.St;
         MemoryGrid.ItemsSource = st.Select(x => new MemoryRow { S = x }).ToList();
         int changed = st.Count(x => x.NeedsReapply);
         MemoryStatus.Text = $"{_memory!.Career}: {st.Count} remembered edit(s), {st.Count(x => x.State == "kept")} kept, {changed} changed by the game"
             + (st.Count - changed - st.Count(x => x.State == "kept") is int other and > 0 ? $", {other} not checkable" : "") + $". Checked {DateTime.Now:HH:mm:ss}.";
+        StatusText.Text = "Edits checked.";
+        return st;
     }
 
-    private void MemoryReapplyAll_Click(object s, RoutedEventArgs e)
+    private async void MemoryReapplyAll_Click(object s, RoutedEventArgs e)
     {
-        var st = MemoryStatusNow(out var why);
-        if (st == null) { MessageBox.Show(why); return; }
-        Reapply(st.Where(x => x.NeedsReapply).ToList());
+        if (await RefreshMemory() is not { } st) return; // why is in the My edits status line
+        await Reapply(st.Where(x => x.NeedsReapply).ToList());
     }
 
-    private void MemoryReapplySelected_Click(object s, RoutedEventArgs e)
+    private async void MemoryReapplySelected_Click(object s, RoutedEventArgs e)
     {
         var picked = MemoryGrid.SelectedItems.OfType<MemoryRow>().Select(r => r.S.Edit).ToHashSet();
-        var st = MemoryStatusNow(out var why);
-        if (st == null) { MessageBox.Show(why); return; }
-        Reapply(st.Where(x => picked.Contains(x.Edit) && x.NeedsReapply).ToList());
+        if (await RefreshMemory() is not { } st) return; // why is in the My edits status line
+        await Reapply(st.Where(x => picked.Contains(x.Edit) && x.NeedsReapply).ToList());
     }
 
-    private void Reapply(List<EditStatus> items)
+    /// <summary>Confirms on the UI thread, then writes the edits back one by one in the background (each a guarded,
+    /// locked write). Cancel stops between writes.</summary>
+    private async Task Reapply(List<EditStatus> items)
     {
-        var l = _ctx.Layout!;
+        var l = _ctx.Layout;
+        if (l == null) { MessageBox.Show("Game not detected."); return; }
         if (items.Count == 0) { MemoryStatus.Text = "Nothing to re-apply: every selected edit is kept, or can't be checked."; return; }
-        if (_session.CheckBuild(l) is string warn) { MessageBox.Show(warn); return; }
+        if (BuildWarning(l) is string warn) { MessageBox.Show(warn); return; }
         var list = string.Join("\n", items.Take(30).Select(x => $"{x.Edit.Player} {x.Edit.Field}: {PlayerTable.DescribeField(x.Edit.Field, x.Now!.Value)} -> {PlayerTable.DescribeField(x.Edit.Field, x.Edit.Value)}"))
             + (items.Count > 30 ? $"\n... and {items.Count - 30} more" : "");
         if (MessageBox.Show($"Write these {items.Count} value(s) back?\n\n{list}", "Re-apply edits", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
         if (!EnsureBackup()) return;
-        var (n, err) = _memory!.Reapply(l, items, _ctx.Freezer.History);
-        RefreshMemory(); RefreshRatings();
-        MemoryStatus.Text = $"Re-applied {n} of {items.Count}." + (err != null ? $" Stopped: {err}." : " Check the cards in-game before saving.");
-        if (err != null) MessageBox.Show(MemoryStatus.Text);
+        var memory = _memory!; var history = _ctx.Freezer.History;
+        var (ok, res) = await RunJob("Re-apply edits", (ct, p) =>
+        {
+            int n = 0;
+            foreach (var x in items)
+            {
+                if (ct.IsCancellationRequested) return (N: n, Err: (string?)"cancelled");
+                p.Report($"Re-applying {n + 1} of {items.Count}: {x.Edit.Player} {x.Edit.Field}");
+                var (w, err) = memory.Reapply(l, new[] { x }, history);
+                n += w;
+                if (err != null) return (N: n, Err: err);
+            }
+            return (N: n, Err: (string?)null);
+        });
+        RefreshRatings();
+        await RefreshMemory();
+        if (!ok) return;
+        MemoryStatus.Text = $"Re-applied {res.N} of {items.Count}." + (res.Err != null ? $" Stopped: {res.Err}." : " Check the cards in-game before saving.");
+        if (res.Err != null && res.Err != "cancelled") MessageBox.Show(MemoryStatus.Text);
     }
 
     private void MemoryForget_Click(object s, RoutedEventArgs e)
@@ -117,44 +142,63 @@ public partial class MainWindow
         if (rows.Count == 0 || _memory == null) return;
         if (MessageBox.Show($"Stop tracking {rows.Count} edit(s)? The game is not changed.", "Forget edits", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
         _memory.Forget(rows.Select(r => r.S.Edit));
-        RefreshMemory();
+        _ = RefreshMemory();
     }
 
     // ------------------------------------------------------------------ league
 
-    private List<PlayerSnapshot>? TakeLeague()
+    private const string TableNotReadable = "The player table is not readable right now (loading?). Go to the hub and try again.";
+
+    private async void LeagueSnapshot_Click(object s, RoutedEventArgs e)
     {
         var l = _ctx.Layout;
-        if (l == null) { MessageBox.Show("Game not detected."); return null; }
-        var all = PlayerSnapshot.TakeAll(l);
-        if (all.Count == 0) { MessageBox.Show("The player table is not readable right now (loading?). Go to the hub and try again."); return null; }
-        return all;
-    }
-
-    private void LeagueSnapshot_Click(object s, RoutedEventArgs e)
-    {
-        if (TakeLeague() is not { } all) return;
+        if (l == null) { MessageBox.Show("Game not detected."); return; }
         var path = Path.Combine(LeagueDir, $"league_{DateTime.Now:yyyyMMdd_HHmmss}.json");
-        PlayerSnapshot.SaveAll(path, all);
-        LeagueStatus.Text = $"{all.Count} players saved to {path}. Play or sim, then Compare with snapshot.";
+        var (ok, n) = await RunJob("Snapshot league", (ct, p) =>
+        {
+            p.Report("Reading every player...");
+            var all = PlayerSnapshot.TakeAll(l);
+            if (all.Count == 0) return 0;
+            ct.ThrowIfCancellationRequested();
+            p.Report($"Saving {all.Count} players...");
+            PlayerSnapshot.SaveAll(path, all);
+            return all.Count;
+        });
+        if (!ok) return;
+        if (n == 0) { MessageBox.Show(TableNotReadable); return; }
+        LeagueStatus.Text = $"{n} players saved to {path}. Play or sim, then Compare with snapshot.";
+        StatusText.Text = $"League snapshot saved ({n} players).";
     }
 
-    private void LeagueCompare_Click(object s, RoutedEventArgs e)
+    private async void LeagueCompare_Click(object s, RoutedEventArgs e)
     {
         var l = _ctx.Layout;
         if (l == null) { MessageBox.Show("Game not detected."); return; }
         Directory.CreateDirectory(LeagueDir);
         var dlg = new OpenFileDialog { InitialDirectory = LeagueDir, Filter = "League snapshot (*.json)|*.json" };
         if (dlg.ShowDialog(this) != true) return;
-        List<PlayerSnapshot> then;
-        try { then = PlayerSnapshot.LoadAll(dlg.FileName); } catch (Exception ex) { MessageBox.Show(ex.Message, "Not a league snapshot"); return; }
-        var now = PlayerTable.All(l);
-        if (now.Count == 0) { MessageBox.Show("The player table is not readable right now (loading?)."); return; }
-        var changes = PlayerSnapshot.CompareAll(l, then, now, out int skipped);
-        var view = new ListCollectionView(changes.Select(c => new LeagueRow { C = c }).ToList());
-        LeagueGrid.ItemsSource = view;
+        var file = dlg.FileName;
+        var (ok, r) = await RunJob("Compare league", (ct, p) =>
+        {
+            p.Report("Loading the snapshot...");
+            List<PlayerSnapshot> then;
+            try { then = PlayerSnapshot.LoadAll(file); } catch (Exception ex) { return (Err: "Not a league snapshot: " + ex.Message, Then: (DateTime?)null, Changes: (List<PlayerSnapshot.LeagueChange>?)null, Skipped: 0); }
+            ct.ThrowIfCancellationRequested();
+            p.Report("Reading every player...");
+            var now = PlayerTable.All(l);
+            if (now.Count == 0) return (Err: TableNotReadable, Then: null, Changes: null, Skipped: 0);
+            ct.ThrowIfCancellationRequested();
+            p.Report($"Comparing {now.Count} players...");
+            var changes = PlayerSnapshot.CompareAll(l, then, now, out int skipped);
+            return (Err: (string?)null, Then: then.FirstOrDefault()?.Taken, Changes: changes, Skipped: skipped);
+        });
+        if (!ok) return;
+        if (r.Err != null) { MessageBox.Show(r.Err); return; }
+        var changes = r.Changes!;
+        LeagueGrid.ItemsSource = new ListCollectionView(changes.Select(c => new LeagueRow { C = c }).ToList());
         ApplyLeagueFilter();
-        LeagueStatus.Text = $"{changes.Select(c => c.Player).Distinct().Count()} player(s), {changes.Count} value(s) changed since {then.FirstOrDefault()?.Taken:g}. {skipped} not compared (missing now, or a shared name).";
+        LeagueStatus.Text = $"{changes.Select(c => c.Player).Distinct().Count()} player(s), {changes.Count} value(s) changed since {r.Then:g}. {r.Skipped} not compared (missing now, or a shared name).";
+        StatusText.Text = "League compared.";
     }
 
     private void LeagueFilter_TextChanged(object s, TextChangedEventArgs e) => ApplyLeagueFilter();
@@ -166,13 +210,27 @@ public partial class MainWindow
         v.Filter = f.Length == 0 ? null : o => o is LeagueRow r && (r.Player.Contains(f, StringComparison.OrdinalIgnoreCase) || r.Field.Contains(f, StringComparison.OrdinalIgnoreCase));
     }
 
-    private void LeagueCsv_Click(object s, RoutedEventArgs e)
+    private async void LeagueCsv_Click(object s, RoutedEventArgs e)
     {
-        if (TakeLeague() is not { } all) return;
+        var l = _ctx.Layout;
+        if (l == null) { MessageBox.Show("Game not detected."); return; }
         Directory.CreateDirectory(LeagueDir);
         var dlg = new SaveFileDialog { InitialDirectory = LeagueDir, FileName = $"ratings_{DateTime.Now:yyyyMMdd_HHmm}.csv", Filter = "CSV (*.csv)|*.csv" };
         if (dlg.ShowDialog(this) != true) return;
-        File.WriteAllText(dlg.FileName, PlayerSnapshot.ToCsv(all), new System.Text.UTF8Encoding(true));
-        LeagueStatus.Text = $"{all.Count} players exported to {dlg.FileName}.";
+        var file = dlg.FileName;
+        var (ok, n) = await RunJob("Export ratings CSV", (ct, p) =>
+        {
+            p.Report("Reading every player...");
+            var all = PlayerSnapshot.TakeAll(l);
+            if (all.Count == 0) return 0;
+            ct.ThrowIfCancellationRequested();
+            p.Report($"Writing {all.Count} players...");
+            File.WriteAllText(file, PlayerSnapshot.ToCsv(all), new System.Text.UTF8Encoding(true));
+            return all.Count;
+        });
+        if (!ok) return;
+        if (n == 0) { MessageBox.Show(TableNotReadable); return; }
+        LeagueStatus.Text = $"{n} players exported to {file}.";
+        StatusText.Text = "Ratings CSV exported.";
     }
 }

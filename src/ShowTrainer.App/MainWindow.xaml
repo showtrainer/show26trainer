@@ -27,24 +27,36 @@
     <Border DockPanel.Dock="Top" Background="#FEF3C7" Padding="6" x:Name="BackupBanner">
       <StackPanel Orientation="Horizontal">
         <TextBlock VerticalAlignment="Center" TextWrapping="Wrap" MaxWidth="760">
-          <Run FontWeight="Bold">Back up your save before writing.</Run>
-          <Run>In Eden: right-click the game &gt; Open Save Data Location, and copy that folder somewhere safe. Writes to the wrong copy of a value can corrupt a Road to the Show save.</Run>
+          <Run FontWeight="Bold">Your save is backed up automatically before the first write of each session.</Run>
+          <Run>The copy is verified byte for byte; if it fails, nothing is written. Writes to the wrong copy of a value can corrupt a Road to the Show save.</Run>
         </TextBlock>
           <Button Content="Back up save now" Click="Backup_Click" FontWeight="Bold"/>
-        <CheckBox x:Name="BackupAck" Content="I backed up my save" Margin="12,0" VerticalAlignment="Center" FontWeight="Bold"/>
+        <TextBlock x:Name="BackupState" Margin="12,0" VerticalAlignment="Center" FontWeight="Bold" Text="Not attached"/>
       </StackPanel>
     </Border>
 
     <StatusBar DockPanel.Dock="Bottom">
+      <StatusBarItem x:Name="SafetyItem" ToolTip="Not attached to Eden.">
+        <StackPanel Orientation="Horizontal" Margin="0,0,8,0">
+          <Ellipse x:Name="SafetyDot" Width="11" Height="11" Fill="#9CA3AF" Margin="0,0,6,0" VerticalAlignment="Center"/>
+          <TextBlock x:Name="SafetyText" FontWeight="Bold" Text="Not attached"/>
+        </StackPanel>
+      </StatusBarItem>
       <StatusBarItem><TextBlock x:Name="StatusText" Text="Ready"/></StatusBarItem>
-      <StatusBarItem HorizontalAlignment="Right"><ProgressBar x:Name="Progress" Width="240" Height="14" Maximum="1"/></StatusBarItem>
+      <StatusBarItem HorizontalAlignment="Right">
+        <StackPanel Orientation="Horizontal">
+          <ProgressBar x:Name="JobProgress" Width="120" Height="14" IsIndeterminate="True" Visibility="Collapsed" Margin="0,0,6,0" ToolTip="A background job is running"/>
+          <Button x:Name="JobCancelBtn" Content="Cancel" Visibility="Collapsed" Click="JobCancel_Click" Padding="8,0" Margin="0,0,10,0"/>
+          <ProgressBar x:Name="Progress" Width="240" Height="14" Maximum="1"/>
+        </StackPanel>
+      </StatusBarItem>
     </StatusBar>
 
     <TabControl x:Name="Tabs">
       <TabItem Header="Targets">
         <DockPanel>
           <WrapPanel DockPanel.Dock="Top" Margin="3">
-            <Button Content="Apply all typed values" Click="ApplyAllTargets_Click" FontWeight="Bold"/>
+            <Button IsEnabled="{Binding EditAllowed, RelativeSource={RelativeSource AncestorType=Window}}" ToolTip="{Binding EditBlockedReason, RelativeSource={RelativeSource AncestorType=Window}}" ToolTipService.ShowOnDisabled="True" Content="Apply all typed values" Click="ApplyAllTargets_Click" FontWeight="Bold"/>
             <Button Content="Unfreeze all" Click="UnfreezeAll_Click"/>
             <Button Content="Export cheat file..." Click="Export_Click"/>
             <CheckBox x:Name="LinkCareer" Content="Adjust career totals with season stats" IsChecked="True" VerticalAlignment="Center" Margin="10,0"/>
@@ -69,7 +81,7 @@
               </GroupStyle>
             </DataGrid.GroupStyle>
             <DataGrid.Columns>
-              <DataGridTextColumn Header="Name" Binding="{Binding Name, Mode=OneWay}" IsReadOnly="True" Width="210"/>
+              <DataGridTextColumn Header="Name" Binding="{Binding DisplayName, Mode=OneWay}" IsReadOnly="True" Width="260"/>
               <DataGridTextColumn Header="Now" Binding="{Binding Live, Mode=OneWay}" IsReadOnly="True" Width="70"/>
               <DataGridTemplateColumn Header="New value" Width="90">
                 <DataGridTemplateColumn.CellTemplate><DataTemplate>
@@ -78,7 +90,7 @@
               </DataGridTemplateColumn>
               <DataGridTemplateColumn Header="" Width="80">
                 <DataGridTemplateColumn.CellTemplate><DataTemplate>
-                  <Button Content="Apply" Click="ApplyRow_Click" Margin="1" Padding="4,1"/>
+                  <Button IsEnabled="{Binding EditAllowed, RelativeSource={RelativeSource AncestorType=Window}}" ToolTip="{Binding EditBlockedReason, RelativeSource={RelativeSource AncestorType=Window}}" ToolTipService.ShowOnDisabled="True" Content="Apply" Click="ApplyRow_Click" Margin="1" Padding="4,1"/>
                 </DataTemplate></DataGridTemplateColumn.CellTemplate>
               </DataGridTemplateColumn>
               <DataGridTemplateColumn Header="Freeze" Width="60">
@@ -101,8 +113,8 @@
             <TextBox x:Name="PlayerSearch" Width="200" Margin="3" KeyDown="PlayerSearch_KeyDown"/>
             <ComboBox x:Name="PositionFilter" Width="95" ToolTip="Only players whose primary position is this"/>
             <ComboBox x:Name="PlayerSort" Width="120"/>
-            <Button Content="Find" Click="PlayerFind_Click" FontWeight="Bold" ToolTip="An empty name lists everyone"/>
-            <Button Content="Apply all typed ratings" Click="PlayerApplyAll_Click"/>
+            <Button x:Name="PlayerFindBtn" Content="Find" Click="PlayerFind_Click" FontWeight="Bold" ToolTip="An empty name lists everyone"/>
+            <Button IsEnabled="{Binding EditAllowed, RelativeSource={RelativeSource AncestorType=Window}}" ToolTip="{Binding EditBlockedReason, RelativeSource={RelativeSource AncestorType=Window}}" ToolTipService.ShowOnDisabled="True" Content="Apply all typed ratings" Click="PlayerApplyAll_Click"/>
             <Border Width="1" Background="#CBD5E1" Margin="8,2"/>
             <TextBlock Text="Fill" VerticalAlignment="Center" Margin="2,0"/>
             <ComboBox x:Name="FillGroup" Width="130"/>
@@ -111,9 +123,9 @@
             <Button Content="Fill" Click="PlayerFill_Click" ToolTip="Types the value into the New value column only; nothing is written until you Apply"/>
             <Button Content="Clear typed" Click="PlayerClearTyped_Click"/>
             <Border Width="1" Background="#CBD5E1" Margin="8,2"/>
-            <Button Content="Snapshot player" Click="PlayerSnapshot_Click" ToolTip="Saves this player's ratings and settings to a file you can compare or restore later"/>
-            <Button Content="Compare / restore..." Click="PlayerRestore_Click"/>
-            <Button Content="Copy ratings from..." Click="PlayerCopyFrom_Click" ToolTip="Types another player's ratings into New value; nothing is written until you Apply"/>
+            <Button x:Name="PlayerSnapshotBtn" Content="Snapshot player" Click="PlayerSnapshot_Click" ToolTip="Saves this player's ratings and settings to a file you can compare or restore later"/>
+            <Button x:Name="PlayerRestoreBtn" Content="Compare / restore..." Click="PlayerRestore_Click"/>
+            <Button x:Name="PlayerCopyBtn" Content="Copy ratings from..." Click="PlayerCopyFrom_Click" ToolTip="Types another player's ratings into New value; nothing is written until you Apply"/>
           </WrapPanel>
           <TextBlock x:Name="PlayerStatus" DockPanel.Dock="Top" Margin="6,0,6,4" TextWrapping="Wrap" Text="Load your career, then search by any part of a name. In New value you can type a number, or +5 / -5."/>
           <ListBox x:Name="PlayerList" DockPanel.Dock="Left" Width="250" DisplayMemberPath="Label" SelectionChanged="PlayerList_SelectionChanged"/>
@@ -124,7 +136,7 @@
                 <TextBlock x:Name="SettingsNote" TextWrapping="Wrap" Foreground="#4B5563" Margin="0,2,0,4"
                            Text="Pick a player. Changed settings show in blue until you apply them."/>
                 <StackPanel Orientation="Horizontal">
-                  <Button Content="Apply settings" Click="PlayerApplySettings_Click" FontWeight="Bold"/>
+                  <Button IsEnabled="{Binding EditAllowed, RelativeSource={RelativeSource AncestorType=Window}}" ToolTip="{Binding EditBlockedReason, RelativeSource={RelativeSource AncestorType=Window}}" ToolTipService.ShowOnDisabled="True" Content="Apply settings" Click="PlayerApplySettings_Click" FontWeight="Bold"/>
                   <Button Content="Discard changes" Click="PlayerRevertSettings_Click"/>
                 </StackPanel>
               </StackPanel>
@@ -145,7 +157,7 @@
               </DataGridTemplateColumn>
               <DataGridTemplateColumn Header="" Width="60">
                 <DataGridTemplateColumn.CellTemplate><DataTemplate>
-                  <Button Content="Apply" Click="PlayerApplyRow_Click" Margin="1" Padding="4,1"/>
+                  <Button IsEnabled="{Binding EditAllowed, RelativeSource={RelativeSource AncestorType=Window}}" ToolTip="{Binding EditBlockedReason, RelativeSource={RelativeSource AncestorType=Window}}" ToolTipService.ShowOnDisabled="True" Content="Apply" Click="PlayerApplyRow_Click" Margin="1" Padding="4,1"/>
                 </DataTemplate></DataGridTemplateColumn.CellTemplate>
               </DataGridTemplateColumn>
               <DataGridTextColumn Header="Note" Binding="{Binding Note, Mode=OneWay}" IsReadOnly="True" Width="*"/>
@@ -153,13 +165,74 @@
           </DataGrid>
         </DockPanel>
       </TabItem>
+      <TabItem Header="Perks">
+        <DockPanel>
+          <WrapPanel DockPanel.Dock="Top" Margin="3">
+            <Button x:Name="PerksRefreshBtn" Content="Refresh" Click="PerksRefresh_Click"/>
+            <TextBlock Text="Show:" VerticalAlignment="Center" Margin="10,0,3,0"/>
+            <ComboBox x:Name="PerkFilter" Width="120" SelectionChanged="PerkFilter_Changed"/>
+            <Button Content="Max benefit for selected" Click="PerksMaxSelected_Click" Margin="10,0,0,0"
+                    ToolTip="Sets the 4 upgrades to Benefit, Benefit, Benefit, Extra benefit 1 (the mastered setup with the strongest main benefit). Nothing is written until you press Apply."/>
+            <Button x:Name="PerksMaxAllBtn" Content="Max benefit for all shown" Click="PerksMaxAll_Click"/>
+            <Button IsEnabled="{Binding EditAllowed, RelativeSource={RelativeSource AncestorType=Window}}" ToolTip="{Binding EditBlockedReason, RelativeSource={RelativeSource AncestorType=Window}}" ToolTipService.ShowOnDisabled="True" Content="Apply changes" Click="PerksApply_Click" FontWeight="Bold" Margin="10,0,0,0"/>
+            <Button Content="Discard changes" Click="PerksDiscard_Click"/>
+          </WrapPanel>
+          <TextBlock x:Name="PerkStatus" DockPanel.Dock="Top" Margin="6,2" TextWrapping="Wrap"
+                     Text="Your RTTS perks. Each perk has 4 upgrades; each one improves a condition, the main benefit, or adds an extra benefit. Pick the upgrades, then Apply. Leave and re-open the in-game perks screen to see the change, then save in-game."/>
+          <DataGrid x:Name="PerkGrid" AutoGenerateColumns="False" HeadersVisibility="Column" SelectionMode="Extended"
+                    CanUserAddRows="False" CanUserDeleteRows="False">
+            <DataGrid.Columns>
+              <DataGridTextColumn Header="#" Binding="{Binding Id, Mode=OneWay}" IsReadOnly="True" Width="35"/>
+              <DataGridTextColumn Header="Tab" Binding="{Binding Category, Mode=OneWay}" IsReadOnly="True" Width="85"/>
+              <DataGridTextColumn Header="Perk" Binding="{Binding Name, Mode=OneWay}" IsReadOnly="True" Width="170"/>
+              <DataGridTextColumn Header="Now" Binding="{Binding LevelNow, Mode=OneWay}" IsReadOnly="True" Width="75"/>
+              <DataGridTemplateColumn Header="Upgrade 1" Width="135">
+                <DataGridTemplateColumn.CellTemplate><DataTemplate>
+                  <ComboBox ItemsSource="{Binding Choices}" DisplayMemberPath="Label" SelectedValuePath="Value" IsEnabled="{Binding Editable}"
+                            SelectedValue="{Binding S0, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+                </DataTemplate></DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
+              <DataGridTemplateColumn Header="Upgrade 2" Width="135">
+                <DataGridTemplateColumn.CellTemplate><DataTemplate>
+                  <ComboBox ItemsSource="{Binding Choices}" DisplayMemberPath="Label" SelectedValuePath="Value" IsEnabled="{Binding Editable}"
+                            SelectedValue="{Binding S1, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+                </DataTemplate></DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
+              <DataGridTemplateColumn Header="Upgrade 3" Width="135">
+                <DataGridTemplateColumn.CellTemplate><DataTemplate>
+                  <ComboBox ItemsSource="{Binding Choices}" DisplayMemberPath="Label" SelectedValuePath="Value" IsEnabled="{Binding Editable}"
+                            SelectedValue="{Binding S2, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+                </DataTemplate></DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
+              <DataGridTemplateColumn Header="Upgrade 4" Width="135">
+                <DataGridTemplateColumn.CellTemplate><DataTemplate>
+                  <ComboBox ItemsSource="{Binding Choices}" DisplayMemberPath="Label" SelectedValuePath="Value" IsEnabled="{Binding Editable}"
+                            SelectedValue="{Binding S3, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+                </DataTemplate></DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
+              <DataGridTextColumn Header="New" Binding="{Binding LevelNew, Mode=OneWay}" IsReadOnly="True" Width="75"/>
+              <DataGridTextColumn Header="Note" Binding="{Binding Note, Mode=OneWay}" IsReadOnly="True" Width="*"/>
+            </DataGrid.Columns>
+            <DataGrid.RowStyle>
+              <Style TargetType="DataGridRow">
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding Pending}" Value="True">
+                    <Setter Property="Background" Value="#DBEAFE"/>
+                    <Setter Property="FontWeight" Value="Bold"/>
+                  </DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </DataGrid.RowStyle>
+          </DataGrid>
+        </DockPanel>
+      </TabItem>
       <TabItem Header="My edits">
         <DockPanel>
           <WrapPanel DockPanel.Dock="Top" Margin="3">
-            <Button Content="Check now" Click="MemoryRefresh_Click" FontWeight="Bold"/>
-            <Button Content="Re-apply all changed" Click="MemoryReapplyAll_Click"/>
-            <Button Content="Re-apply selected" Click="MemoryReapplySelected_Click"/>
-            <Button Content="Forget selected" Click="MemoryForget_Click" ToolTip="Stops tracking these edits; does not change the game"/>
+            <Button x:Name="MemoryCheckBtn" Content="Check now" Click="MemoryRefresh_Click" FontWeight="Bold"/>
+            <Button x:Name="MemoryReapplyAllBtn" Content="Re-apply all changed" Click="MemoryReapplyAll_Click"/>
+            <Button x:Name="MemoryReapplySelectedBtn" Content="Re-apply selected" Click="MemoryReapplySelected_Click"/>
+            <Button x:Name="MemoryForgetBtn" Content="Forget selected" Click="MemoryForget_Click" ToolTip="Stops tracking these edits; does not change the game"/>
             <TextBlock x:Name="MemoryStatus" VerticalAlignment="Center" Margin="10,0" TextWrapping="Wrap"
                        Text="Every player edit you make is remembered for this career, across launches. Check now shows which ones the game has changed since (progression, streaks, slumps)."/>
           </WrapPanel>
@@ -179,9 +252,9 @@
       <TabItem Header="League">
         <DockPanel>
           <WrapPanel DockPanel.Dock="Top" Margin="3">
-            <Button Content="Snapshot league" Click="LeagueSnapshot_Click" FontWeight="Bold" ToolTip="Saves every player's ratings and settings (read-only)"/>
-            <Button Content="Compare with snapshot..." Click="LeagueCompare_Click"/>
-            <Button Content="Export ratings CSV..." Click="LeagueCsv_Click"/>
+            <Button x:Name="LeagueSnapshotBtn" Content="Snapshot league" Click="LeagueSnapshot_Click" FontWeight="Bold" ToolTip="Saves every player's ratings and settings (read-only)"/>
+            <Button x:Name="LeagueCompareBtn" Content="Compare with snapshot..." Click="LeagueCompare_Click"/>
+            <Button x:Name="LeagueCsvBtn" Content="Export ratings CSV..." Click="LeagueCsv_Click"/>
             <TextBlock Text="Filter:" VerticalAlignment="Center" Margin="10,0,2,0"/>
             <TextBox x:Name="LeagueFilter" Width="160" Margin="3" TextChanged="LeagueFilter_TextChanged" ToolTip="Player or field name"/>
             <TextBlock x:Name="LeagueStatus" VerticalAlignment="Center" Margin="10,0" TextWrapping="Wrap"

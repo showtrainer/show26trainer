@@ -48,15 +48,22 @@ public sealed class EditHistory
     /// <summary>Writes the old bytes back, only if the target is unchanged since the edit. Returns null on success, else why nothing was written.</summary>
     public string? Undo(GuestLayout l, EditRecord r)
     {
+        lock (WriteLock.Gate) return UndoLocked(l, r);
+    }
+
+    private string? UndoLocked(GuestLayout l, EditRecord r)
+    {
         if (r.Undone) return "already undone";
         lock (_lock)
             if (_items.Any(x => !x.Undone && x != r && x.When > r.When && x.Address < r.Address + (ulong)r.Before.Length && r.Address < x.Address + (ulong)x.Before.Length))
                 return "a later edit changed the same bytes; undo that one first";
         l.Memory.Refresh();
+        if (Resolve.RootResolver.WriteGate(l) is string gate) return gate;
         if (r.Revalidate(l) is string why) return why;
         var now = l.Memory.ReadBytes(r.Address, r.Before.Length);
         if (now == null) return "memory read failed";
         if (!now.AsSpan().SequenceEqual(r.After)) return $"the value changed since the edit (now {Hex(now)}, expected {Hex(r.After)}); the game may have updated it";
+        if (AutoBackup.Gate() is string nb) return nb;
         if (!l.Memory.Write(r.Address, r.Before)) return "memory write failed";
         var back = l.Memory.ReadBytes(r.Address, r.Before.Length);
         if (back == null || !back.AsSpan().SequenceEqual(r.Before)) return "the write did not read back";

@@ -85,8 +85,29 @@ public sealed class TrainerSession
     public string? GameTitle { get; set; }
     public ulong MainVa { get; set; }
     public ulong HeapBase { get; set; }
+    /// <summary>Profiles only: the static roots in main and their code signatures (see <see cref="Resolve.RootResolver"/>).</summary>
+    public List<RootSignature>? Roots { get; set; }
+    /// <summary>Profiles only: where the Perks screen keeps its own copy of the token count (known build only).</summary>
+    public TokenCacheInfo? TokenCache { get; set; }
     public List<AddressEntry> Entries { get; set; } = new();
     public ScanState? Scan { get; set; }
+
+    /// <summary>The profile for this exact build if there is one, else the newest profile for the same title (for signatures).
+    /// Returns null when there is none. <paramref name="exact"/> says which.</summary>
+    public static TrainerSession? FindProfile(string dir, GuestLayout layout, out string? path, out bool exact)
+    {
+        path = null; exact = false;
+        if (layout.TitleId == null || !Directory.Exists(dir)) return null;
+        if (layout.BuildId != null)
+        {
+            var p = Path.Combine(dir, $"{layout.TitleId}_{layout.BuildId[..16]}.json");
+            if (File.Exists(p)) { path = p; exact = true; return Load(p); }
+        }
+        var newest = Directory.GetFiles(dir, layout.TitleId + "_*.json").OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault();
+        if (newest == null) return null;
+        path = newest;
+        return Load(newest);
+    }
 
     public static readonly JsonSerializerOptions Json = new()
     {

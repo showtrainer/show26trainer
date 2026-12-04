@@ -116,20 +116,31 @@ public partial class MainWindow
 
     private void PlayerSearch_KeyDown(object s, KeyEventArgs e) { if (e.Key == Key.Enter) PlayerFind_Click(s, e); }
 
-    private void PlayerFind_Click(object s, RoutedEventArgs e)
+    private async void PlayerFind_Click(object s, RoutedEventArgs e)
     {
         var l = _ctx.Layout;
         if (l == null) { PlayerStatus.Text = "Game not detected."; return; }
-        if (_session.CheckBuild(l) is string warn) { PlayerStatus.Text = warn; return; }
+        if (BuildWarning(l) is string warn) { PlayerStatus.Text = warn; return; }
         const int Max = 500;
-        var found = PlayerTable.Find(l, PlayerSearch.Text);
-        if (PositionFilter.SelectedIndex > 0) found = found.Where(p => p.Position == (string)PositionFilter.SelectedItem).ToList();
-        var ovr = PlayerTable.Fields[0];
-        var items = found.Select(p => new PlayerItem { P = p, Overall = PlayerTable.Read(l, p, ovr) });
-        items = PlayerSort.SelectedIndex == 1 ? items.OrderByDescending(i => i.Overall ?? 0).ThenBy(i => i.P.Name) : items.OrderBy(i => i.P.Name);
-        PlayerList.ItemsSource = items.Take(Max).ToList();
-        PlayerStatus.Text = found.Count == 0 ? "No players found (is your career loaded and on the hub?)" : $"{found.Count} found" + (found.Count > Max ? $", showing {Max}" : "");
-        if (found.Count == 1) PlayerList.SelectedIndex = 0;
+        string query = PlayerSearch.Text;
+        string? position = PositionFilter.SelectedIndex > 0 ? (string)PositionFilter.SelectedItem : null;
+        bool byOverall = PlayerSort.SelectedIndex == 1;
+        var (ok, r) = await RunJob("Find players", (ct, p) =>
+        {
+            p.Report("Reading the player table...");
+            var found = PlayerTable.Find(l, query);
+            if (position != null) found = found.Where(x => x.Position == position).ToList();
+            ct.ThrowIfCancellationRequested();
+            var ovr = PlayerTable.Fields[0];
+            var items = found.Select(x => new PlayerItem { P = x, Overall = PlayerTable.Read(l, x, ovr) });
+            items = byOverall ? items.OrderByDescending(i => i.Overall ?? 0).ThenBy(i => i.P.Name) : items.OrderBy(i => i.P.Name);
+            return (Count: found.Count, Items: items.Take(Max).ToList());
+        });
+        if (!ok) return;
+        PlayerList.ItemsSource = r.Items;
+        PlayerStatus.Text = r.Count == 0 ? "No players found (is your career loaded and on the hub?)" : $"{r.Count} found" + (r.Count > Max ? $", showing {Max}" : "");
+        StatusText.Text = $"{r.Count} player(s) found.";
+        if (r.Count == 1) PlayerList.SelectedIndex = 0;
     }
 
     private void PlayerList_SelectionChanged(object s, SelectionChangedEventArgs e)
@@ -161,7 +172,8 @@ public partial class MainWindow
     private void RefreshSettings(Core.Guest.GuestLayout? l)
     {
         var info = l != null && _player != null ? PlayerTable.ReadInfo(l, _player) : null;
-        _infoText.Text = info == null ? "" : string.Join("\n", info.Chunk(2).Select(c => string.Join("   ", c.Select(x => $"{x.Name + ":",-10} {x.Value,-7}"))));
+        _infoText.Text = info == null ? "" : string.Join("\n", info.Chunk(2).Select(c => string.Join("   ", c.Select(x => $"{x.Name + ":",-10} {x.Value,-7}"))))
+            + $"\nPitches:   {Pitches.Describe(l!, _player!)}";
         _loadingSettings = true;
         try
         {
@@ -216,7 +228,7 @@ public partial class MainWindow
     {
         var l = _ctx.Layout;
         if (l == null) { MessageBox.Show("Game not detected."); return false; }
-        if (_session.CheckBuild(l) is string warn) { MessageBox.Show(warn); return false; }
+        if (BuildWarning(l) is string warn) { MessageBox.Show(warn); return false; }
         if (!EnsureBackup()) return false;
         if (!_playerWarned && MessageBox.Show("Edits to players are saved with your career (proven for ratings and for your own settings). The game can still change ratings later through progression, streaks or slumps.\n\n" +
                 "Before the first edit to each player, the trainer saves a snapshot you can restore from (Compare / restore...).\n\nContinue?",
@@ -231,14 +243,15 @@ public partial class MainWindow
         return true;
     }
 
-    /// <summary>Shared backup prompt (Targets and Players). False if the user backs out.</summary>
+    /// <summary>Makes this session's automatic save backup now (before the first write), so a failure shows before anything is
+    /// written. Every write path also checks it in Core. False if the backup failed: then nothing may be written.</summary>
     private bool EnsureBackup()
     {
-        if (BackupAck.IsChecked == true) return true;
-        var res = MessageBox.Show("You have not backed up your save in this session.\n\nYes = back up now and continue\nNo = continue without a backup\nCancel = don't write",
-            "Back up your save", MessageBoxButton.YesNoCancel, MessageBoxImage.Warning);
-        if (res == MessageBoxResult.Cancel || (res == MessageBoxResult.Yes && !MakeBackup())) return false;
-        BackupAck.IsChecked = true;
+        if (_ctx.Backup is not { } b) { MessageBox.Show("Not attached to Eden."); return false; }
+        if (b.Ready) return true;
+        StatusText.Text = "Backing up your save before the first write...";
+        if (b.Ensure() is string why) { MessageBox.Show(why, "Save backup failed", MessageBoxButton.OK, MessageBoxImage.Error); StatusText.Text = "Nothing was written: the save backup failed."; return false; }
+        UpdateBackupState();
         return true;
     }
 
@@ -302,19 +315,32 @@ public partial class MainWindow
         PlayerStatus.Text = $"Typed {rows.Count} value(s). Nothing is written until you press Apply all typed ratings.";
     }
 
-    private void PlayerCopyFrom_Click(object s, RoutedEventArgs e)
+    private async void PlayerCopyFrom_Click(object s, RoutedEventArgs e)
     {
         var l = _ctx.Layout;
-        if (l == null || _player == null) { MessageBox.Show("Pick the player to copy TO first."); return; }
-        var name = Prompt.Ask(this, "Copy ratings", $"Full name of the player whose ratings to type into {_player.Name}'s New value column:");
+        var target = _player;
+        if (l == null || target == null) { MessageBox.Show("Pick the player to copy TO first."); return; }
+        var name = Prompt.Ask(this, "Copy ratings", $"Full name of the player whose ratings to type into {target.Name}'s New value column:");
         if (string.IsNullOrWhiteSpace(name)) return;
-        var src = PlayerTable.All(l).Where(p => p.Name.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
-        if (src.Count != 1) { MessageBox.Show(src.Count == 0 ? $"No player named {name}." : $"{src.Count} players are named {name}; can't tell which."); return; }
-        if (PlayerTable.Recheck(l, src[0], out var why) == null) { MessageBox.Show(why); return; }
+        var fields = _ratings.Select(r => r.Field).ToList();
+        var (ok, res) = await RunJob("Copy ratings", (ct, p) =>
+        {
+            p.Report($"Looking up {name.Trim()}...");
+            var src = PlayerTable.All(l).Where(x => x.Name.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
+            if (src.Count != 1) return (Err: src.Count == 0 ? $"No player named {name}." : $"{src.Count} players are named {name}; can't tell which.", Src: (PlayerRef?)null, Values: (Dictionary<RatingField, byte>?)null);
+            if (PlayerTable.Recheck(l, src[0], out var why) == null) return (Err: why, Src: null, Values: null);
+            var values = new Dictionary<RatingField, byte>();
+            foreach (var f in fields) if (PlayerTable.Read(l, src[0], f) is byte v) values[f] = v;
+            return (Err: (string?)null, Src: src[0], Values: values);
+        });
+        if (!ok) return;
+        if (res.Err != null) { MessageBox.Show(res.Err); return; }
+        if (_player != target) { PlayerStatus.Text = "The selected player changed while copying; nothing was typed."; return; }
         int n = 0;
         foreach (var r in _ratings)
-            if (PlayerTable.Read(l, src[0], r.Field) is byte v && v.ToString() != r.Live && v <= 99) { r.EditValue = v.ToString(); n++; }
-        PlayerStatus.Text = $"Typed {n} value(s) from {src[0].Name}. Review them (clear any you don't want, e.g. Overall or Pitching), then Apply all typed ratings.";
+            if (res.Values!.TryGetValue(r.Field, out var v) && v.ToString() != r.Live && v <= 99) { r.EditValue = v.ToString(); n++; }
+        PlayerStatus.Text = $"Typed {n} value(s) from {res.Src!.Name}. Review them (clear any you don't want, e.g. Overall or Pitching), then Apply all typed ratings.";
+        StatusText.Text = "Ratings copied into New value (nothing written).";
     }
 
     private void PlayerClearTyped_Click(object s, RoutedEventArgs e) { foreach (var r in _ratings) r.EditValue = ""; }
@@ -347,18 +373,27 @@ public partial class MainWindow
 
     // ------------------------------------------------------------------ snapshots
 
-    private void PlayerSnapshot_Click(object s, RoutedEventArgs e)
+    private async void PlayerSnapshot_Click(object s, RoutedEventArgs e)
     {
         var l = _ctx.Layout;
-        if (l == null || _player == null) { MessageBox.Show("Pick a player first."); return; }
-        if (PlayerTable.Recheck(l, _player, out var why) == null) { MessageBox.Show(why); return; }
-        if (PlayerSnapshot.Take(l, _player) is not { } snap) { MessageBox.Show("Could not read the player."); return; }
-        var path = Path.Combine(SnapshotDir, $"{PlayerSnapshot.SafeFileName(_player.Name)}_{DateTime.Now:yyyyMMdd_HHmmss}.json");
-        snap.Save(path);
+        var player = _player;
+        if (l == null || player == null) { MessageBox.Show("Pick a player first."); return; }
+        var path = Path.Combine(SnapshotDir, $"{PlayerSnapshot.SafeFileName(player.Name)}_{DateTime.Now:yyyyMMdd_HHmmss}.json");
+        var (ok, err) = await RunJob("Snapshot player", (ct, p) =>
+        {
+            p.Report($"Reading {player.Name}...");
+            if (PlayerTable.Recheck(l, player, out var why) == null) return why;
+            if (PlayerSnapshot.Take(l, player) is not { } snap) return "Could not read the player.";
+            snap.Save(path);
+            return null;
+        }, cancellable: false);
+        if (!ok) return;
+        if (err != null) { MessageBox.Show(err); return; }
         PlayerStatus.Text = $"Snapshot saved: {path}";
+        StatusText.Text = "Player snapshot saved.";
     }
 
-    private void PlayerRestore_Click(object s, RoutedEventArgs e)
+    private async void PlayerRestore_Click(object s, RoutedEventArgs e)
     {
         var l = _ctx.Layout;
         if (l == null || _player == null) { MessageBox.Show("Pick a player first."); return; }
@@ -369,20 +404,37 @@ public partial class MainWindow
             FileName = PlayerSnapshot.SafeFileName(_player.Name) + "_*.json",
         };
         if (dlg.ShowDialog(this) != true) return;
-        PlayerSnapshot snap;
-        try { snap = PlayerSnapshot.Load(dlg.FileName); } catch (Exception ex) { MessageBox.Show(ex.Message, "Not a snapshot"); return; }
-        if (!snap.Name.Equals(_player.Name, StringComparison.OrdinalIgnoreCase)) { MessageBox.Show($"This snapshot is for {snap.Name}, not {_player.Name}."); return; }
-        if (PlayerTable.Recheck(l, _player, out var why) == null) { MessageBox.Show(why); return; }
-        var diff = snap.Compare(l, _player);
-        if (diff.Count == 0) { MessageBox.Show($"{_player.Name} matches the snapshot from {snap.Taken:g}.", "Compare"); return; }
+        var file = dlg.FileName;
+        var player = _player;
+        // Read and compare in the background; the confirmation and the write gate (backup prompt) stay on the UI thread.
+        var (ok, c) = await RunJob("Compare player", (ct, p) =>
+        {
+            p.Report($"Comparing {player.Name} with the snapshot...");
+            PlayerSnapshot snap;
+            try { snap = PlayerSnapshot.Load(file); } catch (Exception ex) { return (Err: "Not a snapshot: " + ex.Message, Snap: (PlayerSnapshot?)null, Diff: (List<PlayerSnapshot.Difference>?)null); }
+            if (!snap.Name.Equals(player.Name, StringComparison.OrdinalIgnoreCase)) return (Err: $"This snapshot is for {snap.Name}, not {player.Name}.", Snap: null, Diff: null);
+            if (PlayerTable.Recheck(l, player, out var why) == null) return (Err: why, Snap: null, Diff: null);
+            return (Err: (string?)null, Snap: snap, Diff: snap.Compare(l, player));
+        });
+        if (!ok) return;
+        if (c.Err != null) { MessageBox.Show(c.Err); return; }
+        var (snapshot, diff) = (c.Snap!, c.Diff!);
+        if (diff.Count == 0) { MessageBox.Show($"{player.Name} matches the snapshot from {snapshot.Taken:g}.", "Compare"); return; }
         var text = string.Join("\n", diff.Take(40).Select(d => $"{d.Field}: now {d.NowText}, snapshot {d.ThenText}")) + (diff.Count > 40 ? $"\n... and {diff.Count - 40} more" : "");
-        if (MessageBox.Show($"{diff.Count} difference(s) from the snapshot of {snap.Taken:g}:\n\n{text}\n\nRestore the snapshot values?", "Compare / restore",
+        if (MessageBox.Show($"{diff.Count} difference(s) from the snapshot of {snapshot.Taken:g}:\n\n{text}\n\nRestore the snapshot values?", "Compare / restore",
                 MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
-        if (!PlayerWriteGate(_player)) return;
-        var err = snap.Restore(l, _player, _ctx.Freezer.History, out int written);
+        if (!PlayerWriteGate(player)) return;
+        var history = _ctx.Freezer.History;
+        var (ok2, r) = await RunJob("Restore player", (ct, p) =>
+        {
+            p.Report($"Restoring {player.Name}...");
+            var err = snapshot.Restore(l, player, history, out int written); // each value is a guarded, locked write
+            return (Err: err, Written: written);
+        }, cancellable: false);
         foreach (var sc in _settings) sc.Loaded = null;
         RefreshRatings();
-        PlayerStatus.Text = err == null ? $"Restored {written} value(s) to {_player.Name}. Check the card in-game before saving." : $"Stopped after {written} value(s): {err}";
-        if (err != null) MessageBox.Show(PlayerStatus.Text);
+        if (!ok2) return;
+        PlayerStatus.Text = r.Err == null ? $"Restored {r.Written} value(s) to {player.Name}. Check the card in-game before saving." : $"Stopped after {r.Written} value(s): {r.Err}";
+        if (r.Err != null) MessageBox.Show(PlayerStatus.Text);
     }
 }
